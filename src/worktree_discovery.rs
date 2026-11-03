@@ -837,19 +837,17 @@ struct RepositoryCursor {
     entries: std::fs::ReadDir,
 }
 
-fn cursor_identity(root: &ApprovedDirectory) -> Option<kache_fs::InodeId> {
+fn pinned_cursor_identity(root: &ApprovedDirectory) -> Option<kache_fs::InodeId> {
     #[cfg(target_os = "linux")]
     {
         Some(root.identity)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        kache_fs::directory_identity(&root.path).ok()
+        // A pathname identity does not bind an iterator to its parent.
+        let _ = root;
+        None
     }
-}
-
-fn cursor_matches(root: &ApprovedDirectory, identity: kache_fs::InodeId) -> bool {
-    root.verify() && cursor_identity(root) == Some(identity)
 }
 
 fn configured_repositories(
@@ -859,12 +857,25 @@ fn configured_repositories(
     turn: u64,
     is_local: &dyn Fn(&Path) -> bool,
 ) -> Vec<ApprovedDirectory> {
-    static CURSORS: std::sync::LazyLock<std::sync::Mutex<RepositoryCursors>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(RepositoryCursors::default()));
-    let Ok(mut cursors) = CURSORS.lock() else {
-        return Vec::new();
-    };
-    configured_repositories_using(roots, deadline, homes, turn, is_local, &mut cursors)
+    #[cfg(target_os = "linux")]
+    {
+        static CURSORS: std::sync::LazyLock<std::sync::Mutex<RepositoryCursors>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(RepositoryCursors::default()));
+        let Ok(mut cursors) = CURSORS.lock() else {
+            return Vec::new();
+        };
+        configured_repositories_using(roots, deadline, homes, turn, is_local, Some(&mut cursors))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        configured_repositories_using(roots, deadline, homes, turn, is_local, None)
+    }
+}
+
+fn discard_cursor(cursors: &mut Option<&mut RepositoryCursors>, root: &Path) {
+    if let Some(cursors) = cursors {
+        cursors.directories.remove(root);
+    }
 }
 
 fn configured_repositories_using(
@@ -873,13 +884,17 @@ fn configured_repositories_using(
     homes: &[PathBuf],
     turn: u64,
     is_local: &dyn Fn(&Path) -> bool,
-    cursors: &mut RepositoryCursors,
+    mut cursors: Option<&mut RepositoryCursors>,
 ) -> Vec<ApprovedDirectory> {
-    cursors.directories.retain(|root, _| roots.contains(root));
+    if let Some(cursors) = &mut cursors {
+        cursors.directories.retain(|root, _| roots.contains(root));
+    }
     if roots.is_empty() {
         return Vec::new();
     }
-    cursors.next_root %= roots.len();
+    if let Some(cursors) = &mut cursors {
+        cursors.next_root %= roots.len();
+    }
     let offset = (turn % roots.len() as u64) as usize;
     let mut repositories = Vec::new();
     let mut visited = HashSet::new();
@@ -892,16 +907,21 @@ fn configured_repositories_using(
         }
         let configured_root = &roots[index];
         // Admit in configuration order so a full cursor table cannot starve a root.
-        let scheduled =
-            cursors.next_root == index && cursors.directories.len() < MAX_REPOSITORY_ROOTS;
-        if scheduled {
-            cursors.next_root = (index + 1) % roots.len();
-        }
-        if !visited.insert(configured_root) {
+        let scheduled = if let Some(cursors) = &mut cursors {
+            let scheduled =
+                cursors.next_root == index && cursors.directories.len() < MAX_REPOSITORY_ROOTS;
+            if scheduled {
+                cursors.next_root = (index + 1) % roots.len();
+            }
+            scheduled
+        } else {
+            false
+        };
+        if cursors.is_some() && !visited.insert(configured_root) {
             continue;
         }
         if shielded(configured_root, homes) {
-            cursors.directories.remove(configured_root);
+            discard_cursor(&mut cursors, configured_root);
             continue;
         }
         #[cfg(target_os = "linux")]
@@ -909,24 +929,23 @@ fn configured_repositories_using(
         #[cfg(not(target_os = "linux"))]
         let root = {
             let Ok(root) = configured_root.canonicalize() else {
-                cursors.directories.remove(configured_root);
+                discard_cursor(&mut cursors, configured_root);
                 continue;
             };
             if shielded(&root, homes) || !root.is_dir() || !is_local(&root) {
-                cursors.directories.remove(configured_root);
+                discard_cursor(&mut cursors, configured_root);
                 continue;
             }
             root
         };
         let Some(approved_root) = approve_directory(root.as_path(), homes, is_local) else {
-            cursors.directories.remove(configured_root);
+            discard_cursor(&mut cursors, configured_root);
             continue;
         };
-        let Some(identity) = cursor_identity(&approved_root).filter(|_| approved_root.verify())
-        else {
-            cursors.directories.remove(configured_root);
+        if !approved_root.verify() {
+            discard_cursor(&mut cursors, configured_root);
             continue;
-        };
+        }
         let is_repository = |approved: &ApprovedDirectory| {
             if shielded(&approved.path, homes) || !is_local(&approved.path) || !approved.verify() {
                 return false;
@@ -941,22 +960,28 @@ fn configured_repositories_using(
         };
         let root_is_repository = is_repository(&approved_root);
         let position = repositories.len();
-        let tracked = scheduled || cursors.directories.contains_key(configured_root);
-        if cursors
-            .directories
-            .get(configured_root)
-            .is_some_and(|cursor| cursor.identity != identity)
+        let mut tracked = false;
+        if let (Some(cursors), Some(identity)) =
+            (&mut cursors, pinned_cursor_identity(&approved_root))
         {
-            cursors.directories.remove(configured_root);
-        }
-        if tracked
-            && !cursors.directories.contains_key(configured_root)
-            && let Ok(entries) = std::fs::read_dir(approved_root.access_path())
-        {
-            cursors.directories.insert(
-                configured_root.clone(),
-                RepositoryCursor { identity, entries },
-            );
+            let replaced = cursors
+                .directories
+                .get(configured_root)
+                .is_some_and(|cursor| cursor.identity != identity);
+            if replaced {
+                cursors.directories.remove(configured_root);
+            }
+            // An invalidated cursor rejoins the admission queue behind waiting roots.
+            tracked = !replaced && (scheduled || cursors.directories.contains_key(configured_root));
+            if tracked
+                && !cursors.directories.contains_key(configured_root)
+                && let Ok(entries) = std::fs::read_dir(approved_root.access_path())
+            {
+                cursors.directories.insert(
+                    configured_root.clone(),
+                    RepositoryCursor { identity, entries },
+                );
+            }
         }
         let mut temporary = if tracked {
             None
@@ -965,8 +990,8 @@ fn configured_repositories_using(
         };
         let entries = if tracked {
             cursors
-                .directories
-                .get_mut(configured_root)
+                .as_mut()
+                .and_then(|cursors| cursors.directories.get_mut(configured_root))
                 .map(|cursor| &mut cursor.entries)
         } else {
             temporary.as_mut()
@@ -977,7 +1002,7 @@ fn configured_repositories_using(
                 if Instant::now() >= deadline {
                     break;
                 }
-                if !cursor_matches(&approved_root, identity) {
+                if !approved_root.verify() {
                     discard = true;
                     break;
                 }
@@ -999,7 +1024,7 @@ fn configured_repositories_using(
             }
         }
         if discard {
-            cursors.directories.remove(configured_root);
+            discard_cursor(&mut cursors, configured_root);
         }
         if root_is_repository {
             repositories.insert(position, approved_root);
@@ -2012,6 +2037,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn configured_parent_eventually_visits_later_entries() {
         let dir = tempfile::tempdir().unwrap();
@@ -2033,7 +2059,7 @@ mod tests {
                 &[],
                 0,
                 &|_| true,
-                &mut cursors,
+                Some(&mut cursors),
             );
             assert!(found.len() <= MAX_REPOSITORY_ENTRIES_PER_ROOT);
             visited.extend(found.into_iter().map(|directory| directory.path));
@@ -2046,7 +2072,7 @@ mod tests {
                         &[],
                         0,
                         &|_| panic!("expired pass must not probe roots"),
-                        &mut cursors,
+                        Some(&mut cursors),
                     )
                     .is_empty()
                 );
@@ -2055,6 +2081,7 @@ mod tests {
         assert_eq!(visited, children);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn configured_parent_replacement_restarts_its_cursor() {
         let dir = tempfile::tempdir().unwrap();
@@ -2074,7 +2101,7 @@ mod tests {
                 &[],
                 0,
                 &|_| true,
-                cursors,
+                Some(cursors),
             )
             .into_iter()
             .map(|directory| directory.path)
@@ -2094,6 +2121,7 @@ mod tests {
         assert_eq!(scan(&mut cursors), replacement);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn configured_parent_cursors_are_bounded_and_fair_across_roots() {
         let dir = tempfile::tempdir().unwrap();
@@ -2142,13 +2170,113 @@ mod tests {
                 &[],
                 turn as u64,
                 &|_| true,
-                &mut cursors,
+                Some(&mut cursors),
             );
             assert!(cursors.directories.len() <= MAX_REPOSITORY_ROOTS);
             visited.extend(found.into_iter().map(|directory| directory.path));
             if visited == expected {
                 break;
             }
+        }
+        assert_eq!(visited, expected);
+    }
+
+    #[test]
+    fn configured_parent_without_pinned_cursors_restarts_each_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let parent = base.join("parent");
+        let original = base.join("original");
+        let replacement = base.join("replacement");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(&replacement).unwrap();
+        for index in 0..MAX_REPOSITORY_ENTRIES_PER_ROOT * 2 {
+            let child = parent.join(format!("old-{index}"));
+            std::fs::create_dir(&child).unwrap();
+            std::fs::write(child.join(".git"), "").unwrap();
+        }
+        for index in 0..3 {
+            let child = replacement.join(format!("new-{index}"));
+            std::fs::create_dir(&child).unwrap();
+            std::fs::write(child.join(".git"), "").unwrap();
+        }
+        let scan = || {
+            configured_repositories_using(
+                std::slice::from_ref(&parent),
+                Instant::now() + DISCOVERY_TIME,
+                &[],
+                0,
+                &|_| true,
+                None,
+            )
+            .into_iter()
+            .map(|directory| directory.path)
+            .collect::<HashSet<_>>()
+        };
+        let first = scan();
+        assert_eq!(first.len(), MAX_REPOSITORY_ENTRIES_PER_ROOT);
+        std::fs::rename(&parent, &original).unwrap();
+        std::fs::rename(&replacement, &parent).unwrap();
+        let second = scan();
+        assert_eq!(second.len(), 3);
+        assert!(second.iter().all(|path| !first.contains(path)));
+        std::fs::rename(&parent, &replacement).unwrap();
+        std::fs::rename(&original, &parent).unwrap();
+        assert_eq!(scan(), first);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replaced_incumbent_cursors_do_not_starve_waiting_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let moved = base.join("moved");
+        std::fs::create_dir(&moved).unwrap();
+        let create_incumbent = |root: &Path| {
+            std::fs::create_dir(root).unwrap();
+            for index in 0..MAX_REPOSITORY_ENTRIES_PER_ROOT * 2 {
+                std::fs::write(root.join(format!("file-{index}")), "").unwrap();
+            }
+        };
+        let mut roots: Vec<_> = (0..MAX_REPOSITORY_ROOTS)
+            .map(|index| {
+                let root = base.join(format!("incumbent-{index}"));
+                create_incumbent(&root);
+                root
+            })
+            .collect();
+        let waiting = base.join("waiting");
+        std::fs::create_dir(&waiting).unwrap();
+        let expected: HashSet<_> = (0..MAX_REPOSITORY_ENTRIES_PER_ROOT * 2 + 6)
+            .map(|index| {
+                let child = waiting.join(format!("repo-{index}"));
+                std::fs::create_dir(&child).unwrap();
+                std::fs::write(child.join(".git"), "").unwrap();
+                child
+            })
+            .collect();
+        roots.push(waiting);
+        let mut cursors = RepositoryCursors::default();
+        let scan = |turn, cursors: &mut RepositoryCursors| {
+            configured_repositories_using(
+                &roots,
+                Instant::now() + DISCOVERY_TIME,
+                &[],
+                turn,
+                &|_| true,
+                Some(cursors),
+            )
+        };
+        assert!(scan(0, &mut cursors).is_empty());
+        assert_eq!(cursors.directories.len(), MAX_REPOSITORY_ROOTS);
+        let mut visited = HashSet::new();
+        for turn in 1..=4 {
+            for (index, root) in roots[..MAX_REPOSITORY_ROOTS].iter().enumerate() {
+                std::fs::rename(root, moved.join(format!("{turn}-{index}"))).unwrap();
+                create_incumbent(root);
+            }
+            visited.extend(scan(turn, &mut cursors).into_iter().map(|item| item.path));
+            assert!(cursors.directories.len() <= MAX_REPOSITORY_ROOTS);
         }
         assert_eq!(visited, expected);
     }
@@ -2857,7 +2985,7 @@ mod tests {
                         &homes,
                         0,
                         &|_| true,
-                        cursors,
+                        Some(cursors),
                     )
                 };
                 assert!(scan(&mut cursors).is_empty());

@@ -171,8 +171,7 @@ mod tests {
         let other = f.target.with_file_name("other");
         fs::create_dir(&other).unwrap();
         fs::write(other.join("keep"), "another adoption").unwrap();
-        let other_adoption = f
-            .store
+        f.store
             .adopt_external_target(&other, &f.config.external_target_roots)
             .unwrap();
         let moved = f.target.with_file_name("renamed");
@@ -188,6 +187,14 @@ mod tests {
                 .len(),
             1
         );
+        f.config.external_target_reap_interval_minutes = 0;
+        assert!(super::run(&f.config, Trigger::Shutdown));
+        assert_eq!(
+            entries(&f.config.cache_dir.join("unit-watch-verified"))
+                .unwrap()
+                .len(),
+            2
+        );
         std::thread::sleep(Duration::from_millis(1200));
         let (path, result) =
             reap_adoption(&f.config, &f.store, &adoption, WINDOW, &mut f.state).unwrap();
@@ -197,9 +204,6 @@ mod tests {
         assert_eq!(fs::metadata(&moved).unwrap().ino(), inode);
         assert_eq!(fs::read_link(f.workspace.join("target")).unwrap(), moved);
         assert!(f.workspace.join("target").is_dir());
-        let (_, result) =
-            reap_adoption(&f.config, &f.store, &other_adoption, WINDOW, &mut f.state).unwrap();
-        assert_eq!(result, None);
         assert!(other.join("keep").exists());
     }
 
@@ -693,6 +697,57 @@ mod tests {
             Path::new("/target (deleted)"),
             Path::new("/target (deleted)")
         ));
+    }
+
+    #[test]
+    fn fresh_state_start_times_rotate_bounded_adoption_batches() {
+        let f = Fixture::new(true);
+        for index in 1..5 {
+            let path = f.target.with_file_name(format!("adoption-{index}"));
+            fs::create_dir(&path).unwrap();
+            f.store
+                .adopt_external_target(&path, &f.config.external_target_roots)
+                .unwrap();
+        }
+        let adoptions = f.store.list_adoptions().unwrap();
+        assert_eq!(adoptions.len(), 5);
+        let ids: Vec<_> = adoptions.iter().map(|adoption| adoption.id).collect();
+        let batch = |state: &mut State| {
+            let mut adoptions = adoptions.clone();
+            state.rotate_adoptions(&mut adoptions, 4);
+            adoptions
+                .into_iter()
+                .take(4)
+                .map(|adoption| adoption.id)
+                .collect::<Vec<_>>()
+        };
+
+        let start = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let batches: Vec<_> = (0..10)
+            .map(|index| {
+                let time = start + Duration::from_secs(index * 600);
+                batch(&mut State::new_at(time))
+            })
+            .collect();
+        let starts: HashSet<_> = batches.iter().map(|batch| batch[0]).collect();
+        assert!(starts.len() > 1, "restart batches never rotated");
+        let seen: HashSet<_> = batches.iter().flatten().copied().collect();
+        assert_eq!(seen.len(), 5);
+
+        let subsecond_starts: HashSet<_> = (0..10)
+            .map(|nanos| {
+                let time = start + Duration::from_nanos(nanos);
+                batch(&mut State::new_at(time))[0]
+            })
+            .collect();
+        assert!(subsecond_starts.len() > 1, "subsecond time had no effect");
+
+        let mut state = State::new_at(start);
+        let first = batch(&mut state);
+        let second = batch(&mut state);
+        let omitted = ids.iter().copied().find(|id| !first.contains(id)).unwrap();
+        assert_eq!(second[0], omitted);
+        assert_eq!(&second[1..], &first[..3]);
     }
 
     #[test]

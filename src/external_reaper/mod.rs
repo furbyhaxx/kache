@@ -64,10 +64,26 @@ mod linux {
 
     impl State {
         fn new() -> Self {
+            Self::new_at(SystemTime::now())
+        }
+
+        fn new_at(now: SystemTime) -> Self {
+            let elapsed = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+            let hash = blake3::hash(&elapsed.as_nanos().to_le_bytes());
+            let mut seed = [0; std::mem::size_of::<usize>()];
+            seed.copy_from_slice(&hash.as_bytes()[..std::mem::size_of::<usize>()]);
             Self {
                 epoch: EPOCH_PREFIX.to_vec(),
                 last: None,
-                cursor: 0,
+                cursor: usize::from_le_bytes(seed),
+            }
+        }
+
+        fn rotate_adoptions(&mut self, adoptions: &mut [ExternalTargetAdoption], limit: usize) {
+            if !adoptions.is_empty() {
+                let start = self.cursor % adoptions.len();
+                adoptions.rotate_left(start);
+                self.cursor = (start + limit.min(adoptions.len())) % adoptions.len();
             }
         }
     }
@@ -110,13 +126,10 @@ mod linux {
             let store = Store::open(config)?;
             let mut seen = HashSet::new();
             let mut adoptions = store.list_adoptions()?;
-            if !adoptions.is_empty() {
-                let start = state.cursor % adoptions.len();
-                adoptions.rotate_left(start);
-                state.cursor = (start
-                    + (config.external_target_reap_max_per_pass as usize).min(adoptions.len()))
-                    % adoptions.len();
-            }
+            state.rotate_adoptions(
+                &mut adoptions,
+                config.external_target_reap_max_per_pass as usize,
+            );
             for adoption in adoptions
                 .into_iter()
                 .take(config.external_target_reap_max_per_pass as usize)

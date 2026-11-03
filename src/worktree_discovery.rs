@@ -37,6 +37,8 @@ const MAX_REPOSITORY_ROOTS: usize = 16;
 const MAX_REPOSITORY_ENTRIES_PER_ROOT: usize = 32;
 #[cfg(target_os = "linux")]
 const MAX_PENDING_CONFIGURED_REPOSITORIES: usize = 32;
+#[cfg(target_os = "linux")]
+const MAX_CONFIGURED_EXPIRED_ATTEMPTS: u8 = 3;
 /// Repositories one discovery pass may ask Git about.
 const DISCOVERY_STEPS: usize = 2_000;
 /// How long one discovery pass may spend.
@@ -235,7 +237,11 @@ fn git_output(
     Some(bytes)
 }
 
-fn inventory(workspace: &Path, deadline: Instant) -> Option<Vec<Worktree>> {
+fn inventory(
+    workspace: &Path,
+    deadline: Instant,
+    homes: &[PathBuf],
+) -> Option<(Vec<Worktree>, bool)> {
     let bytes = git_output(
         workspace,
         &["worktree", "list", "--porcelain", "-z"],
@@ -243,15 +249,23 @@ fn inventory(workspace: &Path, deadline: Instant) -> Option<Vec<Worktree>> {
         deadline,
         MAX_INVENTORY_BYTES,
     )?;
-    Some(
-        parse_worktrees(&bytes)
-            .into_iter()
-            .filter_map(|mut tree| {
-                tree.path = tree.path.canonicalize().ok()?;
+    let mut complete = true;
+    let trees = parse_worktrees(&bytes)
+        .into_iter()
+        .filter_map(|mut tree| match tree.path.canonicalize() {
+            Ok(path) => {
+                tree.path = path;
                 Some(tree)
-            })
-            .collect(),
-    )
+            }
+            Err(_) => {
+                if readable(&tree, homes) {
+                    complete = false;
+                }
+                None
+            }
+        })
+        .collect();
+    Some((trees, complete && Instant::now() < deadline))
 }
 
 /// Where `seed` sits in its own worktree, relative to that worktree's root:
@@ -322,6 +336,7 @@ struct TargetListing {
     targets: Vec<(PathBuf, PathBuf)>,
     links: Vec<PathBuf>,
     sources: Vec<PathBuf>,
+    complete: bool,
 }
 
 /// Cargo-tagged ignored directories and, when requested, ignored target links.
@@ -374,6 +389,7 @@ fn targets_in_worktree(worktree: &Path, deadline: Instant, include_links: bool) 
         targets,
         links,
         sources,
+        complete: Instant::now() < deadline,
     }
 }
 
@@ -849,6 +865,8 @@ struct ConfiguredCandidate {
     root_identity: kache_fs::InodeId,
     #[cfg(target_os = "linux")]
     child_name: Option<std::ffi::OsString>,
+    #[cfg(target_os = "linux")]
+    expired_attempts: u8,
     directory: ApprovedDirectory,
 }
 
@@ -1086,6 +1104,8 @@ fn configured_candidates_using(
                         root_identity: approved_root.identity,
                         #[cfg(target_os = "linux")]
                         child_name: Some(name),
+                        #[cfg(target_os = "linux")]
+                        expired_attempts: 0,
                         directory: child,
                     });
                 }
@@ -1104,6 +1124,8 @@ fn configured_candidates_using(
                     root_identity: approved_root.identity,
                     #[cfg(target_os = "linux")]
                     child_name: None,
+                    #[cfg(target_os = "linux")]
+                    expired_attempts: 0,
                     directory: approved_root,
                 },
             );
@@ -1366,6 +1388,7 @@ fn survey_all(
     turn: u64,
     include_links: bool,
     local_only: Option<&dyn Fn(&Path) -> bool>,
+    mut completed: Option<&mut HashSet<RepositoryKey>>,
 ) -> Vec<Survey> {
     let can_read = |tree: &&Worktree| {
         readable(tree, homes) && local_only.is_none_or(|is_local| is_local(&tree.path))
@@ -1373,7 +1396,7 @@ fn survey_all(
     // Asked in a turned order, so a pass that runs out of time leaves out
     // different repositories each time; answers go back in the given order.
     let order = rotated((0..repositories.len()).collect(), turn);
-    let mut inventories: Vec<Option<Vec<Worktree>>> = std::iter::repeat_with(|| None)
+    let mut inventories: Vec<Option<(Vec<Worktree>, bool)>> = std::iter::repeat_with(|| None)
         .take(repositories.len())
         .collect();
     let asked = in_parallel(&order, |index| {
@@ -1381,7 +1404,7 @@ fn survey_all(
         if !repository.start.verify() || !repository.common.verify() {
             return None;
         }
-        inventory(&repository.start.path, deadline)
+        inventory(&repository.start.path, deadline, homes)
     });
     for (index, trees) in order.into_iter().zip(asked) {
         inventories[index] = trees;
@@ -1393,7 +1416,7 @@ fn survey_all(
         .flat_map(|(index, trees)| {
             trees
                 .iter()
-                .flatten()
+                .flat_map(|(trees, _)| trees.iter())
                 .filter(can_read)
                 .filter_map(|tree| approve_directory(&tree.path, homes, &is_local))
                 .map(move |tree| (index, tree))
@@ -1424,7 +1447,23 @@ fn survey_all(
         .zip(inventories)
         .enumerate()
         .filter_map(|(index, (repository, trees))| {
-            let trees = trees?;
+            let (trees, inventory_complete) = trees?;
+            if let Some(completed) = &mut completed {
+                let complete = inventory_complete
+                    && !trees.is_empty()
+                    && trees.iter().filter(can_read).all(|tree| {
+                        #[cfg(target_os = "linux")]
+                        if !approved_worktrees.contains(&(index, tree.path.clone())) {
+                            return false;
+                        }
+                        listed
+                            .get(&(listing_scope(index), tree.path.clone()))
+                            .is_some_and(|listing| listing.complete)
+                    });
+                if complete {
+                    completed.insert(repository.common.repository_key());
+                }
+            }
             #[cfg(target_os = "linux")]
             let trees: Vec<_> = trees
                 .into_iter()
@@ -1612,6 +1651,7 @@ struct ConfiguredPass<'a> {
     survey_turn: u64,
     is_local: &'a dyn Fn(&Path) -> bool,
     now: &'a dyn Fn() -> Instant,
+    completed: &'a HashSet<RepositoryKey>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1668,8 +1708,20 @@ fn configured_surveys(pass: &ConfiguredPass<'_>, limit: usize) -> Vec<Survey> {
             pass.survey_turn,
             true,
             Some(pass.is_local),
+            None,
         )
     })
+}
+
+#[cfg(target_os = "linux")]
+fn defer_configured_candidate(
+    pending: &mut VecDeque<ConfiguredCandidate>,
+    mut candidate: ConfiguredCandidate,
+) {
+    candidate.expired_attempts += 1;
+    if candidate.expired_attempts < MAX_CONFIGURED_EXPIRED_ATTEMPTS {
+        pending.push_back(candidate);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1714,7 +1766,7 @@ fn configured_surveys_using(
         };
         if !configured_candidate_current(&mut candidate, pass) {
             if (pass.now)() >= pass.deadline {
-                state.pending.push_back(candidate);
+                defer_configured_candidate(&mut state.pending, candidate);
             }
             continue;
         }
@@ -1726,22 +1778,23 @@ fn configured_surveys_using(
         );
         let Some(common) = common else {
             if (pass.now)() >= pass.deadline {
-                state.pending.push_back(candidate);
+                defer_configured_candidate(&mut state.pending, candidate);
             }
             continue;
         };
         let key = common.repository_key();
-        if seen.contains(&key) {
+        if pass.completed.contains(&key) || seen.contains(&key) {
             continue;
         }
         if (pass.now)() >= pass.deadline {
-            state.pending.push_back(candidate);
+            defer_configured_candidate(&mut state.pending, candidate);
             break;
         }
         let ConfiguredCandidate {
             root,
             root_identity,
             child_name,
+            expired_attempts,
             directory,
         } = candidate;
         let repositories = [ApprovedRepository {
@@ -1753,12 +1806,16 @@ fn configured_surveys_using(
         remaining -= 1;
         if (pass.now)() >= pass.deadline {
             let [repository] = repositories;
-            state.pending.push_back(ConfiguredCandidate {
-                root,
-                root_identity,
-                child_name,
-                directory: repository.start,
-            });
+            defer_configured_candidate(
+                &mut state.pending,
+                ConfiguredCandidate {
+                    root,
+                    root_identity,
+                    child_name,
+                    expired_attempts,
+                    directory: repository.start,
+                },
+            );
         } else {
             seen.insert(key);
         }
@@ -1871,6 +1928,7 @@ fn discover_within_using(
         homes,
         None,
     );
+    let mut completed = HashSet::new();
     let mut surveys = survey_all(
         &known_repositories,
         ordinary_deadline,
@@ -1878,6 +1936,7 @@ fn discover_within_using(
         turn,
         !roots.targets.is_empty(),
         None,
+        configured.then_some(&mut completed),
     );
     // One hop out: the repositories beside the worktrees of the known ones.
     // The listing is lazy, so a spent limit stops it at once.
@@ -1900,6 +1959,7 @@ fn discover_within_using(
         turn,
         !roots.targets.is_empty(),
         None,
+        configured.then_some(&mut completed),
     ));
 
     let mut covered = HashSet::new();
@@ -1928,6 +1988,7 @@ fn discover_within_using(
                 survey_turn: turn,
                 is_local: &is_local,
                 now: &Instant::now,
+                completed: &completed,
             };
             surveys.extend(configured_surveys(&pass, limit));
         }
@@ -1959,6 +2020,7 @@ fn discover_within_using(
                 turn,
                 true,
                 Some(&is_local),
+                None,
             ));
         }
     }
@@ -2486,6 +2548,7 @@ mod tests {
             survey_turn: 0,
             is_local: &|_| true,
             now: &clock,
+            completed: &HashSet::new(),
         };
         let mut state = ConfiguredDiscovery::default();
         let candidates = configured_candidates_using(
@@ -2535,6 +2598,7 @@ mod tests {
             survey_turn: 0,
             is_local: &|_| true,
             now: &group_clock,
+            completed: &HashSet::new(),
         };
         configured_surveys_using(&group_pass, 1, &mut state, |_| {
             panic!("grouping that exhausts the deadline must not survey")
@@ -2580,6 +2644,211 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn configured_retries_cannot_block_later_candidates() {
+        use std::cell::{Cell, RefCell};
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        for index in 0..MAX_PENDING_CONFIGURED_REPOSITORIES + 2 {
+            std::fs::create_dir_all(parent.join(format!("repo-{index}/.git"))).unwrap();
+        }
+        let roots = [parent];
+        let start = Instant::now();
+        let deadline = start + DISCOVERY_TIME;
+        let now = Cell::new(start);
+        let clock = || now.get();
+        let pass = ConfiguredPass {
+            roots: &roots,
+            deadline,
+            homes: &[],
+            survey_turn: 0,
+            is_local: &|_| true,
+            now: &clock,
+            completed: &HashSet::new(),
+        };
+        let mut state = ConfiguredDiscovery::default();
+        let candidates = configured_candidates_using(
+            &roots,
+            deadline,
+            &[],
+            0,
+            &|_| true,
+            Some(&mut state.cursors),
+            CandidateScan {
+                max_candidates: MAX_PENDING_CONFIGURED_REPOSITORIES,
+                visited: None,
+            },
+        );
+        state.pending.extend(candidates);
+        let first_batch: HashSet<_> = state
+            .pending
+            .iter()
+            .map(|candidate| candidate.directory.path.clone())
+            .collect();
+        assert_eq!(first_batch.len(), MAX_PENDING_CONFIGURED_REPOSITORIES);
+        let slow = state.pending.front().unwrap().directory.path.clone();
+        let attempts = RefCell::new(Vec::new());
+        for _ in 0..MAX_PENDING_CONFIGURED_REPOSITORIES + 8 {
+            now.set(start);
+            configured_surveys_using(&pass, 1, &mut state, |repositories| {
+                let path = repositories[0].start.path.clone();
+                if path == slow {
+                    now.set(deadline);
+                }
+                attempts.borrow_mut().push(path);
+                Vec::new()
+            });
+            if attempts
+                .borrow()
+                .iter()
+                .any(|path| !first_batch.contains(path))
+            {
+                break;
+            }
+        }
+        assert!(
+            attempts
+                .borrow()
+                .iter()
+                .any(|path| !first_batch.contains(path))
+        );
+        assert_eq!(
+            attempts
+                .borrow()
+                .iter()
+                .filter(|path| path.as_path() == slow.as_path())
+                .count(),
+            usize::from(MAX_CONFIGURED_EXPIRED_ATTEMPTS)
+        );
+        let retried = Cell::new(false);
+        for _ in 0..MAX_PENDING_CONFIGURED_REPOSITORIES + 8 {
+            now.set(start);
+            configured_surveys_using(&pass, 1, &mut state, |repositories| {
+                if repositories[0].start.path == slow {
+                    retried.set(true);
+                }
+                Vec::new()
+            });
+            if retried.get() {
+                break;
+            }
+        }
+        assert!(retried.get(), "expired candidate was never rediscovered");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn configured_skips_a_completed_ordinary_survey() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let parent = base.join("parent");
+        let repo = parent.join("repo");
+        let sibling = base.join("sibling");
+        std::fs::create_dir_all(&repo).unwrap();
+        commit_and_add_worktree(&repo, &sibling);
+        std::fs::rename(&sibling, base.join("moved")).unwrap();
+        let deadline = Instant::now() + DISCOVERY_TIME;
+        let inventory = git_output(
+            &repo,
+            &["worktree", "list", "--porcelain", "-z"],
+            GIT_TIMEOUT,
+            deadline,
+            MAX_INVENTORY_BYTES,
+        )
+        .unwrap();
+        assert!(
+            parse_worktrees(&inventory)
+                .iter()
+                .any(|tree| tree.path == sibling && tree.prunable)
+        );
+        let mut seen = HashSet::new();
+        let ordinary = by_repository([(repo.clone(), None)], &mut seen, 1, deadline, &[], None);
+        assert_eq!(ordinary.len(), 1);
+        let key = ordinary[0].common.repository_key();
+        let mut completed = HashSet::new();
+        assert_eq!(
+            survey_all(
+                &ordinary,
+                deadline,
+                &[],
+                0,
+                true,
+                None,
+                Some(&mut completed)
+            )
+            .len(),
+            1
+        );
+        assert!(completed.contains(&key));
+        let roots = [parent];
+        let pass = ConfiguredPass {
+            roots: &roots,
+            deadline,
+            homes: &[],
+            survey_turn: 0,
+            is_local: &|_| true,
+            now: &Instant::now,
+            completed: &completed,
+        };
+        let mut state = ConfiguredDiscovery::default();
+        let called = Cell::new(false);
+        configured_surveys_using(&pass, 1, &mut state, |_| {
+            called.set(true);
+            Vec::new()
+        });
+        assert!(!called.get(), "completed ordinary survey was repeated");
+
+        let mut expired = HashSet::new();
+        assert!(
+            survey_all(
+                &ordinary,
+                Instant::now(),
+                &[],
+                0,
+                true,
+                None,
+                Some(&mut expired)
+            )
+            .is_empty()
+        );
+        assert!(expired.is_empty());
+        std::fs::write(repo.join(".git/index"), b"invalid index").unwrap();
+        let mut incomplete = HashSet::new();
+        assert_eq!(
+            survey_all(
+                &ordinary,
+                deadline,
+                &[],
+                0,
+                true,
+                None,
+                Some(&mut incomplete)
+            )
+            .len(),
+            1
+        );
+        assert!(!incomplete.contains(&key));
+        let retry = ConfiguredPass {
+            roots: &roots,
+            deadline,
+            homes: &[],
+            survey_turn: 0,
+            is_local: &|_| true,
+            now: &Instant::now,
+            completed: &incomplete,
+        };
+        let mut state = ConfiguredDiscovery::default();
+        configured_surveys_using(&retry, 1, &mut state, |_| {
+            called.set(true);
+            Vec::new()
+        });
+        assert!(called.get(), "unfinished ordinary survey was not retried");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn configured_batches_keep_per_root_entry_limit() {
         use std::cell::RefCell;
 
@@ -2602,6 +2871,7 @@ mod tests {
             survey_turn: 0,
             is_local: &|_| true,
             now: &Instant::now,
+            completed: &HashSet::new(),
         };
         let mut state = ConfiguredDiscovery::default();
         let visited = RefCell::new(HashSet::new());
@@ -2660,6 +2930,7 @@ mod tests {
                 survey_turn: turn as u64,
                 is_local: &|_| true,
                 now: &Instant::now,
+                completed: &HashSet::new(),
             };
             configured_surveys_using(&pass, 1, &mut state, |repositories| {
                 if repositories[0].start.path == later {
@@ -2690,6 +2961,7 @@ mod tests {
             survey_turn: 0,
             is_local: &|_| true,
             now: &Instant::now,
+            completed: &HashSet::new(),
         };
         let mut state = ConfiguredDiscovery::default();
         let candidates = configured_candidates_using(

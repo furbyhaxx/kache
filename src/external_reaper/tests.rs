@@ -62,7 +62,10 @@ mod tests {
 
     impl Fixture {
         fn new(adopt: bool) -> Self {
-            let temp = tempfile::tempdir().unwrap();
+            Self::from_temp(tempfile::tempdir().unwrap(), adopt)
+        }
+
+        fn from_temp(temp: tempfile::TempDir, adopt: bool) -> Self {
             let mut config = crate::test_support::test_config(temp.path().join("cache"));
             config.external_target_reap = true;
             config.target_cleanup_config_valid = true;
@@ -261,6 +264,57 @@ mod tests {
         assert!(f.fingerprint().exists());
         std::thread::sleep(Duration::from_millis(1200));
         assert!(f.reap().unwrap().is_some());
+    }
+
+    #[test]
+    fn shared_cargo_fingerprint_read_restarts_the_idle_window() {
+        if isolated("shared_cargo_fingerprint_read_restarts_the_idle_window") {
+            return;
+        }
+        let mount_dir = tempfile::tempdir().unwrap();
+        let mount = mount_dir.path().join("atime");
+        fs::create_dir(&mount).unwrap();
+        let output = Command::new("mount")
+            .args(["-t", "tmpfs", "-o", "strictatime", "tmpfs"])
+            .arg(&mount)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "cannot mount fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut f = Fixture::from_temp(tempfile::tempdir_in(&mount).unwrap(), true);
+        fs::remove_dir_all(f.target.join("debug/build")).unwrap();
+        let fingerprint = f
+            .target
+            .join("debug/.fingerprint/serde-0123456789abcdef/lib-serde");
+        fs::create_dir_all(fingerprint.parent().unwrap()).unwrap();
+        fs::write(&fingerprint, "fingerprint").unwrap();
+        let old =
+            filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(3600));
+        filetime::set_file_times(&fingerprint, old, old).unwrap();
+
+        assert_eq!(f.reap().unwrap(), None);
+        let armed = filetime::FileTime::from_last_access_time(&fs::metadata(&fingerprint).unwrap());
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(fs::read(&fingerprint).unwrap(), b"fingerprint");
+        let accessed =
+            filetime::FileTime::from_last_access_time(&fs::metadata(&fingerprint).unwrap());
+        assert!(accessed > armed, "fingerprint read was not observable");
+        assert_eq!(f.reap().unwrap(), None);
+        assert!(fingerprint.exists());
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(f.reap().unwrap().is_some());
+        assert!(!fingerprint.exists());
+        drop(f);
+        assert!(
+            Command::new("umount")
+                .arg(&mount)
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 
     #[test]

@@ -14,6 +14,8 @@ use crate::config::Config;
 use crate::maintenance::{Trigger, is_quiet, unix_now_secs};
 use crate::store::Store;
 use anyhow::Result;
+#[cfg(target_os = "linux")]
+use std::collections::VecDeque;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -33,6 +35,8 @@ const MAX_EXTERNAL_SOURCES: usize = 16;
 /// Configured repository roots and directory entries inspected per pass.
 const MAX_REPOSITORY_ROOTS: usize = 16;
 const MAX_REPOSITORY_ENTRIES_PER_ROOT: usize = 32;
+#[cfg(target_os = "linux")]
+const MAX_PENDING_CONFIGURED_REPOSITORIES: usize = 32;
 /// Repositories one discovery pass may ask Git about.
 const DISCOVERY_STEPS: usize = 2_000;
 /// How long one discovery pass may spend.
@@ -47,6 +51,7 @@ const LAST_RUN_FILE: &str = "target-discovery.last";
 /// When this process last ran discovery, for a volume too full to keep
 /// [`LAST_RUN_FILE`]: `0` before the first run.
 static LAST_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(not(target_os = "linux"))]
 static REPOSITORY_TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
@@ -837,6 +842,21 @@ struct RepositoryCursor {
     entries: std::fs::ReadDir,
 }
 
+struct ConfiguredCandidate {
+    #[cfg(target_os = "linux")]
+    root: PathBuf,
+    #[cfg(target_os = "linux")]
+    root_identity: kache_fs::InodeId,
+    #[cfg(target_os = "linux")]
+    child_name: Option<std::ffi::OsString>,
+    directory: ApprovedDirectory,
+}
+
+struct CandidateScan<'a> {
+    max_candidates: usize,
+    visited: Option<&'a mut HashSet<PathBuf>>,
+}
+
 fn pinned_cursor_identity(root: &ApprovedDirectory) -> Option<kache_fs::InodeId> {
     #[cfg(target_os = "linux")]
     {
@@ -850,6 +870,7 @@ fn pinned_cursor_identity(root: &ApprovedDirectory) -> Option<kache_fs::InodeId>
     }
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 fn configured_repositories(
     roots: &[PathBuf],
     deadline: Instant,
@@ -878,18 +899,45 @@ fn discard_cursor(cursors: &mut Option<&mut RepositoryCursors>, root: &Path) {
     }
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 fn configured_repositories_using(
     roots: &[PathBuf],
     deadline: Instant,
     homes: &[PathBuf],
     turn: u64,
     is_local: &dyn Fn(&Path) -> bool,
-    mut cursors: Option<&mut RepositoryCursors>,
+    cursors: Option<&mut RepositoryCursors>,
 ) -> Vec<ApprovedDirectory> {
+    configured_candidates_using(
+        roots,
+        deadline,
+        homes,
+        turn,
+        is_local,
+        cursors,
+        CandidateScan {
+            max_candidates: usize::MAX,
+            visited: None,
+        },
+    )
+    .into_iter()
+    .map(|candidate| candidate.directory)
+    .collect()
+}
+
+fn configured_candidates_using(
+    roots: &[PathBuf],
+    deadline: Instant,
+    homes: &[PathBuf],
+    turn: u64,
+    is_local: &dyn Fn(&Path) -> bool,
+    mut cursors: Option<&mut RepositoryCursors>,
+    mut scan: CandidateScan<'_>,
+) -> Vec<ConfiguredCandidate> {
     if let Some(cursors) = &mut cursors {
         cursors.directories.retain(|root, _| roots.contains(root));
     }
-    if roots.is_empty() {
+    if roots.is_empty() || scan.max_candidates == 0 {
         return Vec::new();
     }
     if let Some(cursors) = &mut cursors {
@@ -902,7 +950,7 @@ fn configured_repositories_using(
         .chain(0..offset)
         .take(MAX_REPOSITORY_ROOTS)
     {
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || repositories.len() >= scan.max_candidates {
             break;
         }
         let configured_root = &roots[index];
@@ -919,6 +967,14 @@ fn configured_repositories_using(
         };
         if cursors.is_some() && !visited.insert(configured_root) {
             continue;
+        }
+        if let Some(visited) = &mut scan.visited {
+            if visited.len() >= MAX_REPOSITORY_ROOTS {
+                break;
+            }
+            if !visited.insert(configured_root.clone()) {
+                continue;
+            }
         }
         if shielded(configured_root, homes) {
             discard_cursor(&mut cursors, configured_root);
@@ -960,6 +1016,9 @@ fn configured_repositories_using(
         };
         let root_is_repository = is_repository(&approved_root);
         let position = repositories.len();
+        let child_capacity = scan
+            .max_candidates
+            .saturating_sub(position.saturating_add(usize::from(root_is_repository)));
         let mut tracked = false;
         if let (Some(cursors), Some(identity)) =
             (&mut cursors, pinned_cursor_identity(&approved_root))
@@ -999,7 +1058,7 @@ fn configured_repositories_using(
         let mut discard = false;
         if let Some(entries) = entries {
             for _ in 0..MAX_REPOSITORY_ENTRIES_PER_ROOT {
-                if Instant::now() >= deadline {
+                if Instant::now() >= deadline || repositories.len() - position >= child_capacity {
                     break;
                 }
                 if !approved_root.verify() {
@@ -1014,12 +1073,21 @@ fn configured_repositories_using(
                 if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                     continue;
                 }
-                let child = approved_root.access_path().join(entry.file_name());
+                let name = entry.file_name();
+                let child = approved_root.access_path().join(&name);
                 let Some(child) = approve_directory(&child, homes, is_local) else {
                     continue;
                 };
                 if is_repository(&child) {
-                    repositories.push(child);
+                    repositories.push(ConfiguredCandidate {
+                        #[cfg(target_os = "linux")]
+                        root: configured_root.clone(),
+                        #[cfg(target_os = "linux")]
+                        root_identity: approved_root.identity,
+                        #[cfg(target_os = "linux")]
+                        child_name: Some(name),
+                        directory: child,
+                    });
                 }
             }
         }
@@ -1027,7 +1095,18 @@ fn configured_repositories_using(
             discard_cursor(&mut cursors, configured_root);
         }
         if root_is_repository {
-            repositories.insert(position, approved_root);
+            repositories.insert(
+                position,
+                ConfiguredCandidate {
+                    #[cfg(target_os = "linux")]
+                    root: configured_root.clone(),
+                    #[cfg(target_os = "linux")]
+                    root_identity: approved_root.identity,
+                    #[cfg(target_os = "linux")]
+                    child_name: None,
+                    directory: approved_root,
+                },
+            );
         }
     }
     repositories
@@ -1425,6 +1504,23 @@ impl From<ApprovedDirectory> for RepositoryStart {
     }
 }
 
+fn common_for_start(
+    start: &ApprovedDirectory,
+    deadline: Instant,
+    homes: &[PathBuf],
+    local_only: Option<&dyn Fn(&Path) -> bool>,
+) -> Option<ApprovedDirectory> {
+    match local_only {
+        Some(is_local)
+            if std::fs::symlink_metadata(start.access_path().join(".git"))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            bare_repository_approved(start, deadline, homes, is_local)
+        }
+        _ => repository_of_approved(start, homes, local_only),
+    }
+}
+
 /// Group `starts` by the repository each is in, keeping the first start of
 /// each and every seed, leaving out repositories in `seen` and starts that
 /// are shielded. Stops taking new repositories at `limit` or `deadline`.
@@ -1461,15 +1557,7 @@ fn by_repository<S: Into<RepositoryStart>>(
         if shielded(&start.path, homes) || !start.verify() {
             continue;
         }
-        let common = match local_only {
-            Some(is_local)
-                if std::fs::symlink_metadata(start.access_path().join(".git"))
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                bare_repository_approved(&start, deadline, homes, is_local)
-            }
-            _ => repository_of_approved(&start, homes, local_only),
-        };
+        let common = common_for_start(&start, deadline, homes, local_only);
         let Some(common) = common else {
             continue;
         };
@@ -1502,6 +1590,181 @@ fn by_repository<S: Into<RepositoryStart>>(
             grouped.remove(&key)
         })
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct ConfiguredDiscovery {
+    cursors: RepositoryCursors,
+    pending: VecDeque<ConfiguredCandidate>,
+    scan_turn: u64,
+}
+
+#[cfg(target_os = "linux")]
+static CONFIGURED_DISCOVERY: std::sync::LazyLock<std::sync::Mutex<ConfiguredDiscovery>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(ConfiguredDiscovery::default()));
+
+#[cfg(target_os = "linux")]
+struct ConfiguredPass<'a> {
+    roots: &'a [PathBuf],
+    deadline: Instant,
+    homes: &'a [PathBuf],
+    survey_turn: u64,
+    is_local: &'a dyn Fn(&Path) -> bool,
+    now: &'a dyn Fn() -> Instant,
+}
+
+#[cfg(target_os = "linux")]
+fn configured_candidate_current(
+    candidate: &mut ConfiguredCandidate,
+    pass: &ConfiguredPass<'_>,
+) -> bool {
+    if !pass.roots.contains(&candidate.root)
+        || shielded(&candidate.root, pass.homes)
+        || !candidate.directory.verify()
+    {
+        return false;
+    }
+    let Some(root) = approve_directory(&candidate.root, pass.homes, pass.is_local) else {
+        return false;
+    };
+    if root.identity != candidate.root_identity || !root.verify() {
+        return false;
+    }
+    let path = if let Some(name) = &candidate.child_name {
+        let path = root.access_path().join(name);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+            return false;
+        }
+        path
+    } else {
+        root.access_path()
+    };
+    if !kache_fs::file_identity(&path)
+        .is_ok_and(|identity| identity == candidate.directory.identity)
+    {
+        return false;
+    }
+    let Ok(path) = std::fs::read_link(candidate.directory.access_path()) else {
+        return false;
+    };
+    if shielded(&path, pass.homes) || !(pass.is_local)(&path) {
+        return false;
+    }
+    candidate.directory.path = path;
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn configured_surveys(pass: &ConfiguredPass<'_>, limit: usize) -> Vec<Survey> {
+    let Ok(mut state) = CONFIGURED_DISCOVERY.lock() else {
+        return Vec::new();
+    };
+    configured_surveys_using(pass, limit, &mut state, |repositories| {
+        survey_all(
+            repositories,
+            pass.deadline,
+            pass.homes,
+            pass.survey_turn,
+            true,
+            Some(pass.is_local),
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn configured_surveys_using(
+    pass: &ConfiguredPass<'_>,
+    limit: usize,
+    state: &mut ConfiguredDiscovery,
+    survey: impl Fn(&[ApprovedRepository]) -> Vec<Survey>,
+) -> Vec<Survey> {
+    state.pending.retain(|candidate| {
+        pass.roots.contains(&candidate.root) && !shielded(&candidate.root, pass.homes)
+    });
+    let mut surveys = Vec::new();
+    let mut seen = HashSet::new();
+    let mut remaining = limit;
+    let mut scanned_roots = HashSet::new();
+    while remaining > 0 && (pass.now)() < pass.deadline {
+        let Some(mut candidate) = state.pending.pop_front() else {
+            if scanned_roots.len() >= MAX_REPOSITORY_ROOTS {
+                break;
+            }
+            let before = scanned_roots.len();
+            let scan_turn = state.scan_turn;
+            state.scan_turn = state.scan_turn.wrapping_add(1);
+            let candidates = configured_candidates_using(
+                pass.roots,
+                pass.deadline,
+                pass.homes,
+                scan_turn,
+                pass.is_local,
+                Some(&mut state.cursors),
+                CandidateScan {
+                    max_candidates: MAX_PENDING_CONFIGURED_REPOSITORIES,
+                    visited: Some(&mut scanned_roots),
+                },
+            );
+            if candidates.is_empty() && scanned_roots.len() == before {
+                break;
+            }
+            state.pending.extend(candidates);
+            continue;
+        };
+        if !configured_candidate_current(&mut candidate, pass) {
+            if (pass.now)() >= pass.deadline {
+                state.pending.push_back(candidate);
+            }
+            continue;
+        }
+        let common = common_for_start(
+            &candidate.directory,
+            pass.deadline,
+            pass.homes,
+            Some(pass.is_local),
+        );
+        let Some(common) = common else {
+            if (pass.now)() >= pass.deadline {
+                state.pending.push_back(candidate);
+            }
+            continue;
+        };
+        let key = common.repository_key();
+        if seen.contains(&key) {
+            continue;
+        }
+        if (pass.now)() >= pass.deadline {
+            state.pending.push_back(candidate);
+            break;
+        }
+        let ConfiguredCandidate {
+            root,
+            root_identity,
+            child_name,
+            directory,
+        } = candidate;
+        let repositories = [ApprovedRepository {
+            start: directory,
+            common,
+            seeds: Vec::new(),
+        }];
+        let found = survey(&repositories);
+        remaining -= 1;
+        if (pass.now)() >= pass.deadline {
+            let [repository] = repositories;
+            state.pending.push_back(ConfiguredCandidate {
+                root,
+                root_identity,
+                child_name,
+                directory: repository.start,
+            });
+        } else {
+            seen.insert(key);
+        }
+        surveys.extend(found);
+    }
+    surveys
 }
 
 /// Discover targets in the Git worktrees of every repository a tracked
@@ -1567,6 +1830,10 @@ fn discover_within_using(
     ) -> Result<bool>,
 ) -> Result<usize> {
     let configured = !roots.repositories.is_empty() && !roots.targets.is_empty();
+    #[cfg(target_os = "linux")]
+    if !configured && let Ok(mut state) = CONFIGURED_DISCOVERY.lock() {
+        *state = ConfiguredDiscovery::default();
+    }
     let start = Instant::now();
     let time = deadline.saturating_duration_since(start);
     let ordinary_deadline = if configured {
@@ -1651,33 +1918,49 @@ fn discover_within_using(
     }
 
     if configured {
-        let repository_turn = REPOSITORY_TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let starts = configured_repositories(
-            roots.repositories,
-            configured_deadline,
-            homes,
-            repository_turn,
-            &is_local,
-        )
-        .into_iter()
-        .map(|repository| (repository, None));
         let limit = DISCOVERY_STEPS.saturating_sub(seen.len());
-        let repositories = by_repository(
-            starts,
-            &mut seen,
-            limit,
-            configured_deadline,
-            homes,
-            Some(&is_local),
-        );
-        surveys.extend(survey_all(
-            &repositories,
-            configured_deadline,
-            homes,
-            turn,
-            true,
-            Some(&is_local),
-        ));
+        #[cfg(target_os = "linux")]
+        {
+            let pass = ConfiguredPass {
+                roots: roots.repositories,
+                deadline: configured_deadline,
+                homes,
+                survey_turn: turn,
+                is_local: &is_local,
+                now: &Instant::now,
+            };
+            surveys.extend(configured_surveys(&pass, limit));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let repository_turn =
+                REPOSITORY_TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let starts = configured_repositories(
+                roots.repositories,
+                configured_deadline,
+                homes,
+                repository_turn,
+                &is_local,
+            )
+            .into_iter()
+            .map(|repository| (repository, None));
+            let repositories = by_repository(
+                starts,
+                &mut seen,
+                limit,
+                configured_deadline,
+                homes,
+                Some(&is_local),
+            );
+            surveys.extend(survey_all(
+                &repositories,
+                configured_deadline,
+                homes,
+                turn,
+                true,
+                Some(&is_local),
+            ));
+        }
     }
 
     if !roots.targets.is_empty() {
@@ -2179,6 +2462,290 @@ mod tests {
             }
         }
         assert_eq!(visited, expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn configured_candidates_wait_for_budget_and_retry_expired_surveys() {
+        use std::cell::{Cell, RefCell};
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        for index in 0..MAX_REPOSITORY_ENTRIES_PER_ROOT * 2 + 6 {
+            std::fs::create_dir_all(parent.join(format!("repo-{index}/.git"))).unwrap();
+        }
+        let roots = [parent];
+        let start = Instant::now();
+        let deadline = start + DISCOVERY_TIME;
+        let now = Cell::new(start);
+        let clock = || now.get();
+        let pass = ConfiguredPass {
+            roots: &roots,
+            deadline,
+            homes: &[],
+            survey_turn: 0,
+            is_local: &|_| true,
+            now: &clock,
+        };
+        let mut state = ConfiguredDiscovery::default();
+        let candidates = configured_candidates_using(
+            &roots,
+            deadline,
+            &[],
+            0,
+            &|_| true,
+            Some(&mut state.cursors),
+            CandidateScan {
+                max_candidates: MAX_PENDING_CONFIGURED_REPOSITORIES,
+                visited: None,
+            },
+        );
+        state.pending.extend(candidates);
+        let expected: Vec<_> = state
+            .pending
+            .iter()
+            .map(|candidate| candidate.directory.path.clone())
+            .collect();
+        assert_eq!(expected.len(), MAX_PENDING_CONFIGURED_REPOSITORIES);
+        assert!(
+            configured_surveys_using(&pass, 0, &mut state, |_| {
+                panic!("a spent step budget must not survey")
+            })
+            .is_empty()
+        );
+        now.set(deadline);
+        assert!(
+            configured_surveys_using(&pass, 1, &mut state, |_| {
+                panic!("an expired pass must not survey")
+            })
+            .is_empty()
+        );
+        assert_eq!(state.pending.len(), expected.len());
+
+        let checks = Cell::new(0);
+        let group_clock = || {
+            let count = checks.get();
+            checks.set(count + 1);
+            if count == 0 { start } else { deadline }
+        };
+        let group_pass = ConfiguredPass {
+            roots: &roots,
+            deadline,
+            homes: &[],
+            survey_turn: 0,
+            is_local: &|_| true,
+            now: &group_clock,
+        };
+        configured_surveys_using(&group_pass, 1, &mut state, |_| {
+            panic!("grouping that exhausts the deadline must not survey")
+        });
+        let ready: Vec<_> = state
+            .pending
+            .iter()
+            .map(|candidate| candidate.directory.path.clone())
+            .collect();
+        assert_eq!(ready.len(), expected.len());
+        assert_eq!(ready.last(), expected.first());
+
+        let attempts = RefCell::new(Vec::new());
+        now.set(start);
+        configured_surveys_using(&pass, 1, &mut state, |repositories| {
+            attempts
+                .borrow_mut()
+                .push(repositories[0].start.path.clone());
+            now.set(deadline);
+            Vec::new()
+        });
+        assert_eq!(state.pending.len(), expected.len());
+        now.set(start);
+        for _ in 0..ready.len() {
+            configured_surveys_using(&pass, 1, &mut state, |repositories| {
+                attempts
+                    .borrow_mut()
+                    .push(repositories[0].start.path.clone());
+                Vec::new()
+            });
+        }
+        assert!(state.pending.is_empty());
+        let mut ordered = vec![ready[0].clone()];
+        ordered.extend(ready.iter().skip(1).cloned());
+        ordered.push(ready[0].clone());
+        assert_eq!(*attempts.borrow(), ordered);
+        configured_surveys_using(&pass, 1, &mut state, |repositories| {
+            assert!(!expected.contains(&repositories[0].start.path));
+            Vec::new()
+        });
+        assert_eq!(state.pending.len(), MAX_PENDING_CONFIGURED_REPOSITORIES - 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn configured_batches_keep_per_root_entry_limit() {
+        use std::cell::RefCell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let roots: Vec<_> = (0..2)
+            .map(|index| {
+                let root = base.join(format!("parent-{index}"));
+                for child in 0..MAX_REPOSITORY_ENTRIES_PER_ROOT + 8 {
+                    std::fs::create_dir_all(root.join(format!("repo-{child}/.git"))).unwrap();
+                }
+                root
+            })
+            .collect();
+        let deadline = Instant::now() + DISCOVERY_TIME;
+        let pass = ConfiguredPass {
+            roots: &roots,
+            deadline,
+            homes: &[],
+            survey_turn: 0,
+            is_local: &|_| true,
+            now: &Instant::now,
+        };
+        let mut state = ConfiguredDiscovery::default();
+        let visited = RefCell::new(HashSet::new());
+        configured_surveys_using(&pass, 100, &mut state, |repositories| {
+            visited
+                .borrow_mut()
+                .insert(repositories[0].start.path.clone());
+            Vec::new()
+        });
+        assert_eq!(visited.borrow().len(), MAX_REPOSITORY_ENTRIES_PER_ROOT * 2);
+        for root in &roots {
+            assert_eq!(
+                visited
+                    .borrow()
+                    .iter()
+                    .filter(|path| path.parent() == Some(root.as_path()))
+                    .count(),
+                MAX_REPOSITORY_ENTRIES_PER_ROOT
+            );
+        }
+        configured_surveys_using(&pass, 100, &mut state, |repositories| {
+            visited
+                .borrow_mut()
+                .insert(repositories[0].start.path.clone());
+            Vec::new()
+        });
+        assert_eq!(
+            visited.borrow().len(),
+            (MAX_REPOSITORY_ENTRIES_PER_ROOT + 8) * 2
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn configured_scan_rotation_advances_after_budget_limited_backlog() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let first = base.join("first");
+        let second = base.join("second");
+        for index in 0..MAX_REPOSITORY_ENTRIES_PER_ROOT * 2 {
+            std::fs::create_dir_all(first.join(format!("repo-{index}/.git"))).unwrap();
+        }
+        let later = second.join("later");
+        std::fs::create_dir_all(later.join(".git")).unwrap();
+        let roots = [first, second];
+        let deadline = Instant::now() + DISCOVERY_TIME;
+        let mut state = ConfiguredDiscovery::default();
+        let visited = Cell::new(false);
+        for turn in 0..=MAX_REPOSITORY_ENTRIES_PER_ROOT {
+            let pass = ConfiguredPass {
+                roots: &roots,
+                deadline,
+                homes: &[],
+                survey_turn: turn as u64,
+                is_local: &|_| true,
+                now: &Instant::now,
+            };
+            configured_surveys_using(&pass, 1, &mut state, |repositories| {
+                if repositories[0].start.path == later {
+                    visited.set(true);
+                }
+                Vec::new()
+            });
+        }
+        assert!(visited.get());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn configured_pending_candidate_is_discarded_when_parent_or_child_is_replaced() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let parent = base.join("parent");
+        let repo = parent.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let roots = [parent.clone()];
+        let deadline = Instant::now() + DISCOVERY_TIME;
+        let pass = ConfiguredPass {
+            roots: &roots,
+            deadline,
+            homes: &[],
+            survey_turn: 0,
+            is_local: &|_| true,
+            now: &Instant::now,
+        };
+        let mut state = ConfiguredDiscovery::default();
+        let candidates = configured_candidates_using(
+            &roots,
+            deadline,
+            &[],
+            0,
+            &|_| true,
+            Some(&mut state.cursors),
+            CandidateScan {
+                max_candidates: MAX_REPOSITORY_ENTRIES_PER_ROOT,
+                visited: None,
+            },
+        );
+        state.pending.extend(candidates);
+        let old_identity = state.pending.front().unwrap().directory.identity;
+        std::fs::rename(&parent, base.join("moved")).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let new_identity = kache_fs::directory_identity(&repo).unwrap();
+        assert_ne!(old_identity, new_identity);
+        let surveyed = Cell::new(false);
+        configured_surveys_using(&pass, 1, &mut state, |repositories| {
+            assert_eq!(repositories[0].start.identity, new_identity);
+            surveyed.set(true);
+            Vec::new()
+        });
+        assert!(surveyed.get());
+
+        let candidates = configured_candidates_using(
+            &roots,
+            deadline,
+            &[],
+            0,
+            &|_| true,
+            Some(&mut state.cursors),
+            CandidateScan {
+                max_candidates: MAX_REPOSITORY_ENTRIES_PER_ROOT,
+                visited: None,
+            },
+        );
+        state.pending.extend(candidates);
+        assert_eq!(
+            state.pending.front().unwrap().directory.identity,
+            new_identity
+        );
+        std::fs::rename(&repo, base.join("moved-repo")).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let latest_identity = kache_fs::directory_identity(&repo).unwrap();
+        assert_ne!(new_identity, latest_identity);
+        surveyed.set(false);
+        configured_surveys_using(&pass, 1, &mut state, |repositories| {
+            assert_eq!(repositories[0].start.identity, latest_identity);
+            surveyed.set(true);
+            Vec::new()
+        });
+        assert!(surveyed.get());
     }
 
     #[test]

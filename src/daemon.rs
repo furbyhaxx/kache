@@ -7195,6 +7195,18 @@ impl Daemon {
 
 // ── Server (thin I/O shell) ──────────────────────────────────────
 
+fn maintenance_enabled(config: &Config) -> bool {
+    config.index_auto_compact || config.external_target_reap
+}
+
+fn spawn_periodic_maintenance(
+    config: &Config,
+    daemon: &Daemon,
+) -> Option<tokio::task::JoinHandle<()>> {
+    maintenance_enabled(config)
+        .then(|| crate::maintenance::spawn_periodic(config.clone(), daemon.request_clock.clone()))
+}
+
 /// Run the daemon server (foreground, blocking).
 pub fn run_server(
     config: &Config,
@@ -7513,9 +7525,7 @@ async fn server_main(
         }
     });
 
-    let maintenance_handle = config
-        .index_auto_compact
-        .then(|| crate::maintenance::spawn_periodic(config.clone(), daemon.request_clock.clone()));
+    let maintenance_handle = spawn_periodic_maintenance(config, &daemon);
 
     // The remote key cache only serves speculative planning. Exact-key remote
     // checks and uploads do not depend on it, so the whole-remote LIST runs
@@ -7687,7 +7697,7 @@ async fn server_main(
     // Handlers and uploads are done, so the index is as idle as this daemon
     // will see it. Quiet rules only: a contended index yields at once, and a
     // large store or live index is skipped, so shutdown stays short.
-    if config.index_auto_compact {
+    if maintenance_enabled(config) {
         crate::maintenance::run_at_shutdown(config.clone()).await;
     }
 

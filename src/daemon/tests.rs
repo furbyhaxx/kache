@@ -2,6 +2,29 @@ use super::*;
 use std::fs;
 use std::sync::mpsc;
 
+#[tokio::test]
+async fn periodic_maintenance_is_scheduled_for_external_target_reaping() {
+    let reap_dir = tempfile::tempdir().unwrap();
+    let mut reap_config = test_config(reap_dir.path());
+    reap_config.index_auto_compact = false;
+    reap_config.external_target_reap = true;
+    let reap_daemon = Daemon::new(reap_config.clone());
+    let reap_handle = spawn_periodic_maintenance(&reap_config, &reap_daemon)
+        .expect("external target reaping requires periodic maintenance");
+    reap_handle.abort();
+    let _ = reap_handle.await;
+
+    let disabled_dir = tempfile::tempdir().unwrap();
+    let mut disabled_config = test_config(disabled_dir.path());
+    disabled_config.index_auto_compact = false;
+    disabled_config.external_target_reap = false;
+    let disabled_daemon = Daemon::new(disabled_config.clone());
+    assert!(
+        spawn_periodic_maintenance(&disabled_config, &disabled_daemon).is_none(),
+        "periodic maintenance must not be scheduled when both tasks are disabled"
+    );
+}
+
 #[test]
 fn identity_publish_context_requires_both_nonempty_values() {
     assert_eq!(identity_publish_context(None, "session", true, false), None);

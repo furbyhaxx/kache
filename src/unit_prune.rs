@@ -342,10 +342,24 @@ pub(crate) struct VerifiedIdle {
     target: VerifiedTarget,
     #[cfg(target_os = "linux")]
     profiles: Vec<VerifiedHeld>,
+    #[cfg(target_os = "linux")]
+    practical: bool,
 }
 
 #[allow(dead_code)]
 impl VerifiedIdle {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn descriptors(&self) -> Vec<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        std::iter::once(self.target.0.as_raw_fd())
+            .chain(
+                self.profiles
+                    .iter()
+                    .flat_map(|profile| profile.locks.0.iter().map(AsRawFd::as_raw_fd)),
+            )
+            .collect()
+    }
+
     pub(crate) fn since(&self) -> SystemTime {
         self.since
     }
@@ -357,7 +371,7 @@ impl VerifiedIdle {
     pub(crate) fn locks_match(&self, root: &Path) -> bool {
         #[cfg(target_os = "linux")]
         {
-            verified_locks_match(root, &self.target, &self.profiles, || true)
+            verified_locks_match(root, &self.target, &self.profiles, self.practical, || true)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -413,6 +427,7 @@ fn verified_locks_match(
     root: &Path,
     target: &VerifiedTarget,
     profiles: &[VerifiedHeld],
+    allow_empty: bool,
     mut tick: impl FnMut() -> bool,
 ) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -430,7 +445,7 @@ fn verified_locks_match(
     let Ok(descriptor) = target.0.metadata() else {
         return false;
     };
-    if profiles.is_empty()
+    if (!allow_empty && profiles.is_empty())
         || !tick()
         || !path.is_dir()
         || !descriptor.is_dir()
@@ -526,6 +541,39 @@ pub(crate) fn verified_watch(
     epoch: &[u8],
     limits: VerifiedWatchLimits,
 ) -> Option<VerifiedIdle> {
+    watch_with_policy(
+        cache_dir, target_dir, now, not_before, window, epoch, limits, false,
+    )
+}
+
+/// Observe adopted contents without requiring fingerprints or visible file reads.
+/// Cargo activity between observations may go undetected.
+#[cfg(target_os = "linux")]
+pub(crate) fn best_effort_watch(
+    cache_dir: &Path,
+    target_dir: &Path,
+    now: SystemTime,
+    not_before: SystemTime,
+    window: Duration,
+    epoch: &[u8],
+    limits: VerifiedWatchLimits,
+) -> Option<VerifiedIdle> {
+    watch_with_policy(
+        cache_dir, target_dir, now, not_before, window, epoch, limits, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn watch_with_policy(
+    cache_dir: &Path,
+    target_dir: &Path,
+    now: SystemTime,
+    not_before: SystemTime,
+    window: Duration,
+    epoch: &[u8],
+    limits: VerifiedWatchLimits,
+    practical: bool,
+) -> Option<VerifiedIdle> {
     #[cfg(target_os = "linux")]
     {
         let ops = VerifiedOps {
@@ -538,12 +586,14 @@ pub(crate) fn verified_watch(
             read: &verified_read_file,
             write: &write_verified,
         };
-        verified_watch_with(cache_dir, target_dir, now, not_before, window, &ops)
+        verified_watch_with_policy(
+            cache_dir, target_dir, now, not_before, window, &ops, practical,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (
-            cache_dir, target_dir, now, not_before, window, epoch, limits,
+            cache_dir, target_dir, now, not_before, window, epoch, limits, practical,
         );
         None
     }
@@ -625,7 +675,7 @@ fn verified_read_file(path: &Path, expected: &std::fs::Metadata) -> std::io::Res
 }
 
 #[cfg(target_os = "linux")]
-fn verified_shows_reads(target: &Path) -> std::io::Result<bool> {
+pub(crate) fn verified_shows_reads(target: &Path) -> std::io::Result<bool> {
     if !matches!(
         crate::cache_fs::classify(&crate::cache_fs::probe(target)),
         crate::cache_fs::CacheFsVerdict::Local
@@ -857,6 +907,7 @@ fn verified_unrecognized_build_entry(
 fn verified_profile(
     profile: &Path,
     budget: &mut VerifiedBudget,
+    practical: bool,
 ) -> Option<Option<VerifiedProfile>> {
     use std::os::unix::fs::MetadataExt;
 
@@ -869,15 +920,23 @@ fn verified_profile(
     let build = profile.join("build");
     let deps = profile.join("deps");
     let examples = profile.join("examples");
-    let has_shared = verified_directory(&shared)?;
-    let has_build = verified_directory(&build)?;
-    let has_deps = verified_directory(&deps)?;
-    let has_examples = verified_directory(&examples)?;
-    let has_incremental = verified_directory(&profile.join("incremental"))?;
+    let directory = |path: &Path| {
+        if practical {
+            Some(std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()))
+        } else {
+            verified_directory(path)
+        }
+    };
+    let has_shared = directory(&shared)?;
+    let has_build = directory(&build)?;
+    let has_deps = directory(&deps)?;
+    let has_examples = directory(&examples)?;
+    let has_incremental = directory(&profile.join("incremental"))?;
     let mut has_lock = false;
     for name in LOCKS {
         match std::fs::symlink_metadata(profile.join(name)) {
             Ok(metadata) if metadata.is_file() => has_lock = true,
+            Ok(_) if practical => return Some(None),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             _ => return None,
         }
@@ -890,10 +949,18 @@ fn verified_profile(
     if has_shared {
         for dir in verified_entries(&shared, budget)? {
             budget.check()?;
-            if !std::fs::symlink_metadata(&dir).ok()?.is_dir() {
+            if !std::fs::symlink_metadata(&dir).ok()?.is_dir()
+                || dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(crate::cargo_layout::legacy_unit_package)
+                    .is_none()
+            {
+                if practical {
+                    continue;
+                }
                 return None;
             }
-            crate::cargo_layout::legacy_unit_package(dir.file_name()?.to_str()?)?;
             legacy.insert(dir.file_name()?.to_os_string());
             fingerprints.push(dir);
         }
@@ -906,15 +973,20 @@ fn verified_profile(
         for package in verified_entries(&build, budget)? {
             budget.check()?;
             let metadata = std::fs::symlink_metadata(&package).ok()?;
-            if metadata.is_file() {
-                verified_unrecognized_build_entry(&package, mount, budget)?;
+            if !metadata.is_dir() {
+                if !practical {
+                    verified_unrecognized_build_entry(&package, mount, budget)?;
+                }
                 continue;
             }
-            if !metadata.is_dir() || verified_mount_id(&package)? != mount {
+            if verified_mount_id(&package)? != mount {
                 return None;
             }
             let name = package.file_name()?;
             if matches!(name.to_str(), Some("fingerprint" | ".fingerprint")) {
+                if practical {
+                    continue;
+                }
                 return None;
             }
             if name
@@ -922,7 +994,7 @@ fn verified_profile(
                 .and_then(crate::cargo_layout::legacy_unit_package)
                 .is_some()
             {
-                if !legacy.contains(name) {
+                if !legacy.contains(name) && !practical {
                     return None;
                 }
                 continue;
@@ -935,11 +1007,16 @@ fn verified_profile(
                     .to_str()
                     .is_some_and(crate::cargo_layout::is_unit_hash);
                 if !metadata.is_dir() || !hash {
-                    verified_unrecognized_build_entry(&unit, mount, budget)?;
+                    if !practical {
+                        verified_unrecognized_build_entry(&unit, mount, budget)?;
+                    }
                     continue;
                 }
                 let fingerprint = unit.join("fingerprint");
-                if !verified_directory(&fingerprint)? {
+                if !directory(&fingerprint)? {
+                    if practical {
+                        continue;
+                    }
                     return None;
                 }
                 fingerprints.push(fingerprint);
@@ -951,13 +1028,13 @@ fn verified_profile(
             for output in verified_entries(&dir, budget)? {
                 budget.check()?;
                 let metadata = std::fs::symlink_metadata(&output).ok()?;
-                if metadata.is_symlink() {
+                if metadata.is_symlink() && !practical {
                     return None;
                 }
             }
         }
     }
-    if fingerprints.is_empty() {
+    if fingerprints.is_empty() && !practical {
         return None;
     }
     fingerprints.sort();
@@ -970,36 +1047,45 @@ fn verified_profile(
     }))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn verified_profiles(target: &Path, budget: &mut VerifiedBudget) -> Option<Vec<VerifiedProfile>> {
+    verified_profiles_with(target, budget, false)
+}
+
+#[cfg(target_os = "linux")]
+fn verified_profiles_with(
+    target: &Path,
+    budget: &mut VerifiedBudget,
+    practical: bool,
+) -> Option<Vec<VerifiedProfile>> {
     let mut profiles = Vec::new();
     for dir in verified_entries(target, budget)? {
         budget.check()?;
         let metadata = std::fs::symlink_metadata(&dir).ok()?;
-        if metadata.is_symlink() {
+        if metadata.is_symlink() && !practical {
             return None;
         }
         if !metadata.is_dir() {
             continue;
         }
-        if let Some(profile) = verified_profile(&dir, budget)? {
+        if let Some(profile) = verified_profile(&dir, budget, practical)? {
             profiles.push(profile);
             continue;
         }
         for nested in verified_entries(&dir, budget)? {
             budget.check()?;
             let metadata = std::fs::symlink_metadata(&nested).ok()?;
-            if metadata.is_symlink() {
+            if metadata.is_symlink() && !practical {
                 return None;
             }
             if metadata.is_dir()
-                && let Some(profile) = verified_profile(&nested, budget)?
+                && let Some(profile) = verified_profile(&nested, budget, practical)?
             {
                 profiles.push(profile);
             }
         }
     }
-    (!profiles.is_empty()).then_some(profiles)
+    (practical || !profiles.is_empty()).then_some(profiles)
 }
 
 #[cfg(target_os = "linux")]
@@ -1030,16 +1116,33 @@ fn verified_fingerprint_marker(name: &std::ffi::OsStr) -> bool {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn verified_fingerprints(
     profiles: &[VerifiedProfile],
     mount: u64,
     budget: &mut VerifiedBudget,
 ) -> Option<(Vec<PathBuf>, String)> {
+    verified_fingerprints_with(profiles, mount, budget, false)
+}
+
+#[cfg(target_os = "linux")]
+fn verified_fingerprints_with(
+    profiles: &[VerifiedProfile],
+    mount: u64,
+    budget: &mut VerifiedBudget,
+    practical: bool,
+) -> Option<(Vec<PathBuf>, String)> {
     use std::os::unix::fs::MetadataExt;
     let mut files = Vec::new();
     let mut digest = blake3::Hasher::new();
     for profile in profiles {
+        if practical && profile.fingerprints.is_empty() {
+            let metadata = std::fs::symlink_metadata(&profile.path).ok()?;
+            digest.update(&metadata.dev().to_le_bytes());
+            digest.update(&metadata.ino().to_le_bytes());
+            digest.update(&metadata.mtime().to_le_bytes());
+            digest.update(&metadata.mtime_nsec().to_le_bytes());
+        }
         for fingerprint in &profile.fingerprints {
             budget.step()?;
             let mut has_marker = false;
@@ -1054,12 +1157,19 @@ fn verified_fingerprints(
                     }
                 } else if metadata.is_file() {
                     has_marker |= verified_fingerprint_marker(path.file_name()?);
-                    files.push(path.clone());
+                } else if practical {
+                    continue;
                 } else {
                     return None;
                 }
-                if verified_mount_id(&path)? != mount {
-                    return None;
+                match verified_mount_id(&path) {
+                    Some(id) if id == mount => {
+                        if metadata.is_file() {
+                            files.push(path.clone());
+                        }
+                    }
+                    None if practical && metadata.is_file() => {}
+                    _ => return None,
                 }
                 let name = path.as_os_str().as_encoded_bytes();
                 digest.update(&(name.len() as u64).to_le_bytes());
@@ -1080,7 +1190,7 @@ fn verified_fingerprints(
                 }
             }
             // Diagnostics and dependency files alone do not establish a Cargo freshness hash.
-            if !has_marker {
+            if !has_marker && !practical {
                 return None;
             }
         }
@@ -1121,6 +1231,7 @@ struct VerifiedEvidence<'a> {
     locks: &'a [VerifiedHeld],
     mount_id: u64,
     record: &'a VerifiedRecord,
+    practical: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -1130,10 +1241,10 @@ impl VerifiedEvidence<'_> {
         if (ops.boot)().as_ref() != Some(&self.record.boot)
             || verified_identity(self.root, self.target)? != self.record.target
             || verified_mount(self.root, budget)? != (self.mount_id, self.record.mount.clone())
-            || verified_profiles(self.root, budget)? != self.profiles
-            || verified_fingerprints(self.profiles, self.mount_id, budget)?.1
+            || verified_profiles_with(self.root, budget, self.practical)? != self.profiles
+            || verified_fingerprints_with(self.profiles, self.mount_id, budget, self.practical)?.1
                 != self.record.fingerprints
-            || !verified_locks_match(self.root, self.target, self.locks, || {
+            || !verified_locks_match(self.root, self.target, self.locks, self.practical, || {
                 budget.step().is_some()
             })
             || verified_identity(self.root, self.target)? != self.record.target
@@ -1146,7 +1257,7 @@ impl VerifiedEvidence<'_> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn verified_watch_with(
     cache_dir: &Path,
     target_dir: &Path,
@@ -1155,8 +1266,29 @@ fn verified_watch_with(
     window: Duration,
     ops: &VerifiedOps<'_>,
 ) -> Option<VerifiedIdle> {
+    verified_watch_with_policy(cache_dir, target_dir, now, not_before, window, ops, false)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn forget_verified_watch(cache_dir: &Path, target_dir: &Path) {
+    let _ = forget_armed(&verified_record(cache_dir, target_dir));
+}
+
+#[cfg(target_os = "linux")]
+fn verified_watch_with_policy(
+    cache_dir: &Path,
+    target_dir: &Path,
+    now: SystemTime,
+    not_before: SystemTime,
+    window: Duration,
+    ops: &VerifiedOps<'_>,
+    practical: bool,
+) -> Option<VerifiedIdle> {
     let mut budget = VerifiedBudget::new(ops.limits.observation);
-    let target = verified_target(target_dir)?;
+    let Some(target) = verified_target(target_dir) else {
+        forget_verified_watch(cache_dir, target_dir);
+        return None;
+    };
     let path = verified_record(cache_dir, target_dir);
     let parent = path.parent()?;
     std::fs::create_dir_all(parent).ok()?;
@@ -1177,7 +1309,6 @@ fn verified_watch_with(
     if window.is_zero() || ops.epoch.is_empty() {
         return None;
     }
-    let epoch = blake3::hash(ops.epoch).to_hex().to_string();
     let boot = (ops.boot)()?;
     let uptime = (ops.uptime)()?;
     if now < not_before {
@@ -1185,7 +1316,7 @@ fn verified_watch_with(
     }
     let target_before = verified_identity(target_dir, &target)?;
     let (mount_id, mount) = verified_mount(target_dir, &mut budget)?;
-    let profiles = verified_profiles(target_dir, &mut budget)?;
+    let profiles = verified_profiles_with(target_dir, &mut budget, practical)?;
     let mut locks = Vec::new();
     for profile in &profiles {
         budget.step()?;
@@ -1197,15 +1328,45 @@ fn verified_watch_with(
             locks: hold_with(&profile.path, true)?,
         });
     }
-    if !verified_locks_match(target_dir, &target, &locks, || budget.step().is_some())
-        || verified_profiles(target_dir, &mut budget)? != profiles
+    if !verified_locks_match(target_dir, &target, &locks, practical, || {
+        budget.step().is_some()
+    }) || verified_profiles_with(target_dir, &mut budget, practical)? != profiles
     {
         return None;
     }
-    let (files, fingerprints) = verified_fingerprints(&profiles, mount_id, &mut budget)?;
-    if !(ops.probe)(target_dir).ok()? {
+    let (files, fingerprints) =
+        verified_fingerprints_with(&profiles, mount_id, &mut budget, practical)?;
+    let shows_reads = if practical && files.is_empty() {
+        false
+    } else {
+        (ops.probe)(target_dir).unwrap_or(false)
+    };
+    if !practical && !shows_reads {
         return None;
     }
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no arguments or memory preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let arm_reads = shows_reads
+        && (!practical
+            || files.iter().all(|file| {
+                std::fs::symlink_metadata(file).is_ok_and(|metadata| {
+                    metadata.uid() == uid
+                        && metadata.nlink() == 1
+                        && metadata.modified().is_ok_and(|modified| {
+                            now.checked_sub(Duration::from_secs(2))
+                                .is_some_and(|cutoff| modified <= cutoff)
+                        })
+                })
+            }));
+    let epoch = if practical {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(ops.epoch);
+        hasher.update(&[u8::from(arm_reads)]);
+        hasher.finalize().to_hex().to_string()
+    } else {
+        blake3::hash(ops.epoch).to_hex().to_string()
+    };
     budget.check()?;
     let after_probe = verified_identity(target_dir, &target)?;
     if target_before.dev != after_probe.dev
@@ -1237,9 +1398,8 @@ fn verified_watch_with(
         if let Some(parent) = legacy.parent().filter(|parent| parent.exists()) {
             crate::atomic::fsync_dir(parent).ok()?;
         }
-        use std::os::unix::fs::MetadataExt;
         let mut armed_files = Vec::new();
-        for file in &files {
+        for file in files.iter().filter(|_| arm_reads) {
             budget.step()?;
             let metadata = std::fs::symlink_metadata(file).ok()?;
             if metadata.modified().ok()? > now.checked_sub(Duration::from_secs(2))? {
@@ -1271,11 +1431,11 @@ fn verified_watch_with(
             }
             armed_files.push((file, armed));
         }
-        if verified_profiles(target_dir, &mut budget)? != profiles {
+        if verified_profiles_with(target_dir, &mut budget, practical)? != profiles {
             return None;
         }
         let (after_files, fingerprint_hash) =
-            verified_fingerprints(&profiles, mount_id, &mut budget)?;
+            verified_fingerprints_with(&profiles, mount_id, &mut budget, practical)?;
         if after_files != files {
             return None;
         }
@@ -1305,6 +1465,7 @@ fn verified_watch_with(
         locks: &locks,
         mount_id,
         record: &record,
+        practical,
     };
     evidence.revalidate(&mut budget, ops)?;
     if (ops.write)(&path, &record).is_err() || evidence.revalidate(&mut budget, ops).is_none() {
@@ -1337,6 +1498,7 @@ fn verified_watch_with(
         _reservation: reservation,
         target,
         profiles: locks,
+        practical,
     })
 }
 
@@ -1795,6 +1957,58 @@ mod tests {
             Duration::from_secs(12 * 3600),
             &ops,
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn practical_watch_can_observe_without_access_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let target = dir.path().join("target");
+        shared_profile(&target.join("debug"));
+        set_times(&target, ago(40));
+        let start = SystemTime::now() - Duration::from_secs(2 * DAY);
+        let uptime = std::cell::Cell::new(Duration::from_secs(DAY));
+        let ops = VerifiedOps {
+            epoch: b"practical",
+            limits: test_limits(),
+            boot: &|| Some("boot-a".into()),
+            uptime: &|| Some(uptime.get()),
+            probe: &|_| Ok(false),
+            arm: &verified_arm_file,
+            read: &verified_read_file,
+            write: &write_verified,
+        };
+        let window = Duration::from_secs(12 * 3600);
+        assert!(
+            verified_watch_with(&cache, &target, start, SystemTime::UNIX_EPOCH, window, &ops)
+                .is_none()
+        );
+        assert!(
+            verified_watch_with_policy(
+                &cache,
+                &target,
+                start,
+                SystemTime::UNIX_EPOCH,
+                window,
+                &ops,
+                true
+            )
+            .is_none()
+        );
+        uptime.set(uptime.get() + window);
+        assert!(
+            verified_watch_with_policy(
+                &cache,
+                &target,
+                start + window,
+                SystemTime::UNIX_EPOCH,
+                window,
+                &ops,
+                true
+            )
+            .is_some()
+        );
     }
 
     #[cfg(target_os = "linux")]

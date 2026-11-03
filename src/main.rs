@@ -23,6 +23,7 @@ mod discovery_sandbox;
 mod disk_recovery;
 mod events;
 mod explain;
+mod external_reaper;
 mod extra_inputs;
 mod fallback;
 mod fallback_planner;

@@ -1,0 +1,651 @@
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::fs::{PermissionsExt, symlink},
+        process::{Command, Stdio},
+    };
+
+    const WINDOW: Duration = Duration::from_secs(1);
+
+    fn isolated(name: &str) -> bool {
+        if std::env::var_os("KACHE_REAPER_TEST_NAMESPACE").is_some() {
+            return false;
+        }
+        let cargo_home = tempfile::tempdir().unwrap();
+        let output = Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("external_reaper::linux::tests::{name}"),
+                "--nocapture",
+            ])
+            .env("KACHE_REAPER_TEST_NAMESPACE", "1")
+            .env("CARGO_HOME", cargo_home.path())
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .output()
+            .unwrap();
+        if name == "real_submount_in_private_namespace_is_kept"
+            && !output.status.success()
+            && output.stderr.starts_with(b"unshare:")
+        {
+            eprintln!("SKIP: private user/mount namespace unavailable");
+            return true;
+        }
+        assert!(
+            output.status.success(),
+            "isolated test failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if output.stderr.windows(5).any(|bytes| bytes == b"SKIP:") {
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        }
+        true
+    }
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        config: Config,
+        store: Store,
+        target: PathBuf,
+        workspace: PathBuf,
+        state: State,
+    }
+
+    impl Fixture {
+        fn new(adopt: bool) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let mut config = crate::test_support::test_config(temp.path().join("cache"));
+            config.external_target_reap = true;
+            config.target_cleanup_config_valid = true;
+            config.external_target_roots = vec![temp.path().join("allowed")];
+            let target = config.external_target_roots[0].join("backing");
+            fs::create_dir_all(target.join("debug/build/serde/0123456789abcdef/fingerprint"))
+                .unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o2755)).unwrap();
+            fs::write(
+                target.join("debug/build/serde/0123456789abcdef/fingerprint/lib-serde"),
+                "fingerprint",
+            )
+            .unwrap();
+            let fingerprint =
+                target.join("debug/build/serde/0123456789abcdef/fingerprint/lib-serde");
+            let old =
+                filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(3600));
+            filetime::set_file_times(&fingerprint, old, old).unwrap();
+            for lock in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
+                fs::write(target.join("debug").join(lock), "").unwrap();
+            }
+            let workspace = temp.path().join("workspace");
+            fs::create_dir(&workspace).unwrap();
+            symlink(&target, workspace.join("target")).unwrap();
+            let store = Store::open(&config).unwrap();
+            fs::set_permissions(&config.cache_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            if adopt {
+                store
+                    .adopt_external_target(&target, &config.external_target_roots)
+                    .unwrap();
+                let snapshot = crate::store::filesystem::snapshot_workspace_target(
+                    &workspace,
+                    &config.external_target_roots[0],
+                    &[],
+                )
+                .unwrap();
+                assert!(
+                    store
+                        .observe_external_target(
+                            &workspace,
+                            &config.external_target_roots[0],
+                            &[],
+                            &snapshot
+                        )
+                        .unwrap()
+                );
+            }
+            Self {
+                _temp: temp,
+                config,
+                store,
+                target,
+                workspace,
+                state: State::new(),
+            }
+        }
+
+        fn reap(&mut self) -> anyhow::Result<Option<usize>> {
+            reap(
+                &self.config,
+                &self.store,
+                &self.target,
+                WINDOW,
+                &mut self.state,
+            )
+        }
+
+        fn fingerprint(&self) -> PathBuf {
+            self.target
+                .join("debug/build/serde/0123456789abcdef/fingerprint/lib-serde")
+        }
+    }
+
+    #[test]
+    fn idle_contents_are_removed_but_backing_and_workspace_links_survive() {
+        if isolated("idle_contents_are_removed_but_backing_and_workspace_links_survive") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        let inode = fs::metadata(&f.target).unwrap().ino();
+        assert_eq!(fs::metadata(&f.target).unwrap().mode() & 0o7777, 0o2755);
+        let link = fs::read_link(f.workspace.join("target")).unwrap();
+        fs::write(f.target.join("Cargo.toml"), "disposable").unwrap();
+        fs::create_dir(f.target.join(".git")).unwrap();
+        fs::write(f.target.join(".git/config"), "disposable").unwrap();
+        let outside = f.workspace.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), "outside consent").unwrap();
+        symlink(&outside, f.target.join("unknown-link")).unwrap();
+        fs::create_dir(f.target.join("debug/deps")).unwrap();
+        symlink(&outside, f.target.join("debug/deps/unknown-link")).unwrap();
+        fs::create_dir(f.target.join("other")).unwrap();
+        symlink(outside.join("keep"), f.target.join("other/.cargo-lock")).unwrap();
+        assert_eq!(f.reap().unwrap(), None);
+        assert!(f.fingerprint().exists());
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(f.reap().unwrap().unwrap() > 0);
+        assert!(entries(&f.target).unwrap().is_empty());
+        assert_eq!(
+            fs::read_to_string(outside.join("keep")).unwrap(),
+            "outside consent"
+        );
+        assert_eq!(fs::metadata(&f.target).unwrap().ino(), inode);
+        assert_eq!(fs::read_link(f.workspace.join("target")).unwrap(), link);
+        assert!(f.workspace.join("target").is_dir());
+        let file = File::open(&f.target).unwrap();
+        assert!(f.store.verify_adoption(&file).unwrap().is_some());
+    }
+
+    #[test]
+    fn fingerprint_free_contents_become_eligible_after_observation() {
+        if isolated("fingerprint_free_contents_become_eligible_after_observation") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        fs::remove_dir_all(f.target.join("debug")).unwrap();
+        fs::write(f.target.join("unknown"), "disposable").unwrap();
+        let inode = fs::metadata(&f.target).unwrap().ino();
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(f.reap().unwrap().is_some());
+        assert!(entries(&f.target).unwrap().is_empty());
+        assert_eq!(fs::metadata(&f.target).unwrap().ino(), inode);
+        assert!(f.workspace.join("target").is_dir());
+    }
+
+    #[test]
+    fn unreadable_fingerprint_file_does_not_prevent_cleanup() {
+        if isolated("unreadable_fingerprint_file_does_not_prevent_cleanup") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        fs::set_permissions(f.fingerprint(), fs::Permissions::from_mode(0)).unwrap();
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(f.reap().unwrap().is_some());
+        assert!(!f.fingerprint().exists());
+    }
+
+    #[test]
+    fn new_profile_restarts_a_fingerprint_free_watch() {
+        if isolated("new_profile_restarts_a_fingerprint_free_watch") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        fs::remove_dir_all(f.target.join("debug")).unwrap();
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        let fingerprint = f.fingerprint();
+        fs::create_dir_all(fingerprint.parent().unwrap()).unwrap();
+        fs::write(&fingerprint, "new fingerprint").unwrap();
+        let old =
+            filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(3600));
+        filetime::set_file_times(&fingerprint, old, old).unwrap();
+        assert_eq!(f.reap().unwrap(), None);
+        assert!(fingerprint.exists());
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(f.reap().unwrap().is_some());
+    }
+
+    #[test]
+    fn busy_fingerprint_free_target_restarts_its_idle_window() {
+        if isolated("busy_fingerprint_free_target_restarts_its_idle_window") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        fs::remove_dir_all(f.target.join("debug/build")).unwrap();
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        let lock = File::open(f.target.join("debug/.cargo-lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(f.reap().unwrap_err().to_string().contains("Cargo locks"));
+        lock.unlock().unwrap();
+        drop(lock);
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(f.reap().unwrap().is_some());
+    }
+
+    #[test]
+    fn readoption_restarts_the_idle_window() {
+        if isolated("readoption_restarts_the_idle_window") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        let id = f.store.list_adoptions().unwrap()[0].id;
+        f.store.release_adoption(id).unwrap();
+        let next = f
+            .store
+            .adopt_external_target(&f.target, &f.config.external_target_roots)
+            .unwrap();
+        assert_ne!(id, next.id);
+        assert_eq!(f.reap().unwrap(), None);
+        assert!(f.fingerprint().exists());
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(f.reap().unwrap().is_some());
+    }
+
+    #[test]
+    fn fingerprint_reads_and_epoch_changes_restart_the_window() {
+        if isolated("fingerprint_reads_and_epoch_changes_restart_the_window") {
+            return;
+        }
+        let mut active = Fixture::new(true);
+        let mut changed = Fixture::new(true);
+        if !unit_prune::verified_shows_reads(&active.target).unwrap() {
+            return;
+        }
+        assert_eq!(active.reap().unwrap(), None);
+        assert_eq!(changed.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        fs::read(active.fingerprint()).unwrap();
+        changed.state = State::new();
+        assert_eq!(active.reap().unwrap(), None);
+        assert_eq!(changed.reap().unwrap(), None);
+        assert!(active.fingerprint().exists());
+        assert!(changed.fingerprint().exists());
+    }
+
+    #[test]
+    fn unadopted_and_identity_replaced_backings_are_kept() {
+        let mut unadopted = Fixture::new(false);
+        assert!(
+            unadopted
+                .reap()
+                .unwrap_err()
+                .to_string()
+                .contains("not adopted")
+        );
+        let mut replaced = Fixture::new(true);
+        fs::rename(&replaced.target, replaced.target.with_file_name("old")).unwrap();
+        fs::create_dir(&replaced.target).unwrap();
+        fs::set_permissions(&replaced.target, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(replaced.target.join("keep"), "new identity").unwrap();
+        assert!(
+            replaced
+                .reap()
+                .unwrap_err()
+                .to_string()
+                .contains("not adopted")
+        );
+        assert!(replaced.target.join("keep").exists());
+    }
+
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn running_binary(path: &Path) -> Child {
+        let child = Child(Command::new(path).arg("30").spawn().unwrap());
+        let maps = PathBuf::from(format!("/proc/{}/maps", child.0.id()));
+        for _ in 0..100 {
+            if fs::read_to_string(&maps).is_ok_and(|text| text.contains(path.to_str().unwrap())) {
+                return child;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("child did not map the target executable");
+    }
+
+    #[test]
+    fn non_cargo_consumer_blocks_without_resetting_cargo_idle() {
+        if isolated("non_cargo_consumer_blocks_without_resetting_cargo_idle") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        let artifact = f.target.join("sleep");
+        fs::copy("/usr/bin/sleep", &artifact).unwrap();
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        let child = running_binary(&artifact);
+        assert!(f.reap().unwrap_err().to_string().contains("consumer"));
+        drop(child);
+        assert!(f.reap().unwrap().is_some());
+        assert!(!artifact.exists());
+    }
+
+    #[test]
+    fn consumer_does_not_delay_starting_cargo_idle_observation() {
+        if isolated("consumer_does_not_delay_starting_cargo_idle_observation") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        let artifact = f.target.join("sleep");
+        fs::copy("/usr/bin/sleep", &artifact).unwrap();
+        let child = running_binary(&artifact);
+        assert!(f.reap().unwrap_err().to_string().contains("consumer"));
+        std::thread::sleep(Duration::from_millis(1200));
+        drop(child);
+        assert!(f.reap().unwrap().is_some());
+        assert!(!artifact.exists());
+    }
+
+    #[test]
+    fn child_open_descriptor_and_cargo_locks_keep_the_backing() {
+        if isolated("child_open_descriptor_and_cargo_locks_keep_the_backing") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        let mut child = Child(
+            Command::new("python3")
+                .arg("-c")
+                .arg(
+                    "import sys; f=open(sys.argv[1]); print('ready', flush=True); sys.stdin.read()",
+                )
+                .arg(f.fingerprint())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut line = String::new();
+        BufReader::new(child.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "ready");
+        assert!(f.reap().unwrap_err().to_string().contains("consumer"));
+        assert!(f.fingerprint().exists());
+        drop(child);
+        let mut mapped = Child(Command::new("python3").arg("-c")
+            .arg("import sys,mmap,os\nf=open(sys.argv[1]); m=mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ); f.close()\nfor fd in os.listdir('/proc/self/fd'):\n try:\n  if os.readlink('/proc/self/fd/'+fd)==sys.argv[1]: os.close(int(fd))\n except OSError: pass\nprint('ready',flush=True); sys.stdin.read()")
+            .arg(f.fingerprint()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+        line.clear();
+        BufReader::new(mapped.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "ready");
+        assert!(format!("{:#}", f.reap().unwrap_err()).contains("mapped consumer"));
+        drop(mapped);
+        let lock = File::open(f.target.join("debug/.cargo-lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(
+            f.reap()
+                .unwrap_err()
+                .to_string()
+                .contains("Cargo locks are held")
+        );
+        lock.unlock().unwrap();
+    }
+
+    #[test]
+    fn adopted_asides_are_disposable_but_sibling_names_are_kept() {
+        if isolated("adopted_asides_are_disposable_but_sibling_names_are_kept") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        let inside = f.target.join(".kache-reaping-123-456");
+        let sibling = f.target.with_file_name(".kache-reaping-unrelated");
+        fs::create_dir(&inside).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        fs::write(inside.join("payload"), "disposable").unwrap();
+        fs::write(sibling.join("payload"), "keep").unwrap();
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(f.reap().unwrap().is_some());
+        assert!(!f.fingerprint().exists());
+        assert!(!inside.exists());
+        assert_eq!(fs::read_to_string(sibling.join("payload")).unwrap(), "keep");
+        assert!(f.workspace.join("target").is_dir());
+        let id = f.store.list_adoptions().unwrap()[0].id;
+        f.store.release_adoption(id).unwrap();
+        assert!(f.reap().is_err());
+        assert!(sibling.join("payload").exists());
+    }
+
+    #[test]
+    fn mountinfo_rejects_submounts_but_accepts_aliases_and_decodes_paths() {
+        let base = b"1 0 0:1 / / rw - tmpfs tmpfs rw\n";
+        assert!(mounts_clear(Path::new("/target"), base).is_ok());
+        let mut submount = base.to_vec();
+        submount.extend_from_slice(b"2 1 0:2 / /target/sub rw - tmpfs tmpfs rw\n");
+        assert!(mounts_clear(Path::new("/target"), &submount).is_err());
+        for line in [
+            "2 1 0:2 / /target rw - tmpfs tmpfs rw\n",
+            "2 1 0:1 /target /alias rw - tmpfs tmpfs rw\n",
+        ] {
+            let mut text = base.to_vec();
+            text.extend_from_slice(line.as_bytes());
+            assert!(mounts_clear(Path::new("/target"), &text).is_ok());
+        }
+        let aliases = mount_aliases(
+            Path::new("/target"),
+            b"1 0 0:1 / / rw - tmpfs tmpfs rw\n2 1 0:1 /target /alias rw - tmpfs tmpfs rw\n",
+        )
+        .unwrap();
+        assert!(aliases.contains(&PathBuf::from("/alias")));
+        assert!(aliases.contains(&PathBuf::from("/target")));
+        let fake_proc = tempfile::tempdir().unwrap();
+        let fds = fake_proc.path().join("1234567/fd");
+        fs::create_dir_all(&fds).unwrap();
+        symlink("/alias/bin", fds.join("3")).unwrap();
+        assert!(consumers_clear_in(fake_proc.path(), &aliases, &[]).is_err());
+        assert_eq!(
+            decoded(br"/space\040tab\011newline\012slash\134").unwrap(),
+            Path::new("/space tab\tnewline\nslash\\")
+        );
+        assert!(decoded(br"/bad\057").is_err());
+        assert!(mounts_clear(Path::new("/target"), b"invalid").is_err());
+        assert!(under(
+            Path::new("/target/a (deleted)"),
+            Path::new("/target")
+        ));
+        assert!(!under(Path::new("/target-other/a"), Path::new("/target")));
+        assert!(under(Path::new("/target (deleted)"), Path::new("/target")));
+        assert!(under(
+            Path::new("/target (deleted)"),
+            Path::new("/target (deleted)")
+        ));
+    }
+
+    #[test]
+    fn interval_and_pass_limit_rotate_adoptions_without_starvation() {
+        if isolated("interval_and_pass_limit_rotate_adoptions_without_starvation") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        if !unit_prune::verified_shows_reads(&f.target).unwrap() {
+            return;
+        }
+        let other = f.target.with_file_name("second");
+        let fingerprint = other.join("debug/build/serde/0123456789abcdef/fingerprint/lib-serde");
+        fs::create_dir_all(fingerprint.parent().unwrap()).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::copy(f.fingerprint(), &fingerprint).unwrap();
+        let old =
+            filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(3600));
+        filetime::set_file_times(&fingerprint, old, old).unwrap();
+        for lock in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
+            fs::write(other.join("debug").join(lock), "").unwrap();
+        }
+        f.store
+            .adopt_external_target(&other, &f.config.external_target_roots)
+            .unwrap();
+        f.config.external_target_reap_max_per_pass = 1;
+        assert!(super::run(&f.config, Trigger::Shutdown));
+        let records = f.config.cache_dir.join("unit-watch-verified");
+        assert_eq!(entries(&records).unwrap().len(), 1);
+        assert!(!super::run(&f.config, Trigger::Shutdown));
+        assert_eq!(entries(&records).unwrap().len(), 1);
+        f.config.external_target_reap_interval_minutes = 0;
+        assert!(super::run(&f.config, Trigger::Shutdown));
+        assert_eq!(entries(&records).unwrap().len(), 2);
+        assert!(f.fingerprint().exists());
+        assert!(fingerprint.exists());
+    }
+
+    #[test]
+    fn unreadable_processes_do_not_hide_readable_maps() {
+        let temp = tempfile::tempdir().unwrap();
+        let process = temp.path().join("1234567");
+        fs::create_dir(&process).unwrap();
+        fs::write(process.join("fd"), "not a readable descriptor directory").unwrap();
+        fs::write(process.join("maps"), "mapped /backing/open\n").unwrap();
+        assert!(consumers_clear_at(temp.path(), Path::new("/backing"), &[]).is_err());
+        fs::write(process.join("maps"), "mapped /other/open\n").unwrap();
+        assert!(consumers_clear_at(temp.path(), Path::new("/backing"), &[]).is_ok());
+        for name in ["cwd", "exe"] {
+            symlink("/backing/consumer", process.join(name)).unwrap();
+            assert!(
+                consumers_clear_at(temp.path(), Path::new("/backing"), &[]).is_err(),
+                "{name}"
+            );
+            fs::remove_file(process.join(name)).unwrap();
+        }
+        fs::write(process.join("maps"), "mapped /back\\slash/open\n").unwrap();
+        assert!(consumers_clear_at(temp.path(), Path::new("/back\\slash"), &[]).is_err());
+    }
+
+    #[test]
+    fn disabled_or_invalid_configuration_keeps_contents() {
+        let mut f = Fixture::new(true);
+        f.config.external_target_reap = false;
+        assert!(!super::run(&f.config, Trigger::Shutdown));
+        f.config.external_target_reap = true;
+        f.config.target_cleanup_config_valid = false;
+        assert!(!super::run(&f.config, Trigger::Shutdown));
+        assert!(f.fingerprint().exists());
+    }
+
+    #[test]
+    fn bind_alias_does_not_prevent_cleanup() {
+        if isolated("bind_alias_does_not_prevent_cleanup") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        fs::copy("/usr/bin/sleep", f.target.join("sleep")).unwrap();
+        let alias = f.workspace.join("bound");
+        fs::create_dir(&alias).unwrap();
+        let initial = f.reap();
+        let output = Command::new("mount")
+            .arg("--bind")
+            .arg(&f.target)
+            .arg(&alias)
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            eprintln!(
+                "SKIP: private bind mount unavailable: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        let consumer = running_binary(&alias.join("sleep"));
+        let busy = f.reap();
+        drop(consumer);
+        let cleaned = f.reap();
+        let unmounted = Command::new("umount").arg(&alias).status().unwrap();
+        assert!(unmounted.success());
+        assert_eq!(initial.unwrap(), None);
+        assert!(busy.unwrap_err().to_string().contains("consumer"));
+        assert!(cleaned.unwrap().is_some());
+        assert!(f.workspace.join("target").is_dir());
+        assert!(!f.fingerprint().exists());
+    }
+
+    #[test]
+    fn unrelated_mount_change_does_not_restart_the_idle_window() {
+        if isolated("unrelated_mount_change_does_not_restart_the_idle_window") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        let source = f.workspace.join("unrelated-source");
+        let destination = f.workspace.join("unrelated-mount");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        let output = Command::new("mount")
+            .arg("--bind")
+            .arg(&source)
+            .arg(&destination)
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            eprintln!(
+                "SKIP: private bind mount unavailable: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let cleaned = f.reap();
+        let unmounted = Command::new("umount").arg(&destination).status().unwrap();
+        assert!(unmounted.success());
+        assert!(cleaned.unwrap().is_some());
+        assert!(!f.fingerprint().exists());
+    }
+
+    #[test]
+    fn real_submount_in_private_namespace_is_kept() {
+        if isolated("real_submount_in_private_namespace_is_kept") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        let mount = f.target.join("submount");
+        fs::create_dir(&mount).unwrap();
+        let output = Command::new("mount")
+            .args(["-t", "tmpfs", "tmpfs"])
+            .arg(&mount)
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            eprintln!(
+                "SKIP: private tmpfs mount unavailable: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let result = f.reap();
+        assert!(
+            Command::new("umount")
+                .arg(&mount)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(result.unwrap_err().to_string().contains("contains a mount"));
+        assert!(f.fingerprint().exists());
+    }
+}

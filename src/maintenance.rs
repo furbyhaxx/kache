@@ -107,6 +107,7 @@ pub(crate) fn run(config: &Config, trigger: Trigger<'_>) {
     let compact = crate::index_compact::run(config, trigger);
     let discovered = crate::worktree_discovery::run(config, trigger);
     let cleaned = crate::target_cleanup::run(config, trigger);
+    let cleaned = crate::external_reaper::run(config, trigger) || cleaned;
     if gap_still_free(heal.as_ref(), compact.as_ref(), discovered, cleaned) {
         crate::target_dedup::idle_slice(config, trigger);
     }

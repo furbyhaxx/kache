@@ -24,7 +24,7 @@ pub(crate) fn run(config: &Config, trigger: Trigger<'_>) -> bool {
 mod linux {
     use super::*;
     use crate::{
-        store::Store,
+        store::{ExternalTargetAdoption, Store},
         unit_prune::{self, VerifiedIdle, VerifiedWatchBudget, VerifiedWatchLimits},
     };
     use anyhow::{Context, bail, ensure};
@@ -124,16 +124,15 @@ mod linux {
                 if !seen.insert((adoption.identity.device, adoption.identity.inode)) {
                     continue;
                 }
-                let path = adoption.backing_path;
-                match reap(config, &store, &path, window, state) {
-                    Ok(Some(entries)) => {
+                match reap_adoption(config, &store, &adoption, window, state) {
+                    Ok((path, Some(entries))) => {
                         tracing::info!(target = %path.display(), entries, "external target reaped")
                     }
-                    Ok(None) => {
+                    Ok((path, None)) => {
                         tracing::info!(target = %path.display(), reason = "Cargo idle window incomplete or unverifiable", "external target kept")
                     }
                     Err(error) => {
-                        tracing::info!(target = %path.display(), reason = %error, "external target kept")
+                        tracing::info!(target = %adoption.backing_path.display(), reason = %error, "external target kept")
                     }
                 }
             }
@@ -372,15 +371,54 @@ mod linux {
         fs::read_dir(path)?.map(|entry| Ok(entry?.path())).collect()
     }
 
+    fn matching_backing(store: &Store, path: &Path, adoption_id: i64) -> Option<Backing> {
+        let backing = Backing::open(path).ok()?;
+        let verified = store.verify_adoption(&backing.file).ok()??;
+        (verified.id == adoption_id).then_some(backing)
+    }
+
+    fn reap_adoption(
+        config: &Config,
+        store: &Store,
+        adoption: &ExternalTargetAdoption,
+        window: Duration,
+        state: &mut State,
+    ) -> anyhow::Result<(PathBuf, Option<usize>)> {
+        let mut backing = matching_backing(store, &adoption.backing_path, adoption.id);
+        if backing.is_none() {
+            let observations = store.external_target_observations()?;
+            let candidates = observations
+                .iter()
+                .filter(|observation| observation.snapshot.backing_identity == adoption.identity)
+                .chain(observations.iter().filter(|observation| {
+                    observation.snapshot.backing_identity != adoption.identity
+                }));
+            let mut seen = HashSet::from([adoption.backing_path.clone()]);
+            for observation in candidates {
+                let path = &observation.snapshot.backing_path;
+                if seen.insert(path.clone()) {
+                    backing = matching_backing(store, path, adoption.id);
+                    if backing.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        let backing = backing.context("no recorded path verifies the adoption")?;
+        let path = backing.path.clone();
+        let result = reap(config, store, &backing, adoption.id, window, state)?;
+        Ok((path, result))
+    }
+
     fn reap(
         config: &Config,
         store: &Store,
-        path: &Path,
+        backing: &Backing,
+        adoption_id: i64,
         window: Duration,
         state: &mut State,
     ) -> anyhow::Result<Option<usize>> {
-        let backing = Backing::open(path)?;
-        let adoption_id = backing.validate(store)?;
+        ensure!(backing.validate(store)? == adoption_id, "adoption changed");
         if crate::cli::target_in_use(&backing.path) {
             unit_prune::forget_verified_watch(&config.cache_dir, &backing.path);
             bail!("Cargo locks are held");
@@ -406,7 +444,7 @@ mod linux {
         let mut ignored = guard.descriptors();
         ignored.push(backing.file.as_raw_fd());
         consumers_clear(&backing.path, &ignored)?;
-        clear(store, &backing, adoption_id, &guard, &ignored).map(Some)
+        clear(store, backing, adoption_id, &guard, &ignored).map(Some)
     }
 
     fn clear(

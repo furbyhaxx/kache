@@ -124,10 +124,13 @@ mod tests {
         }
 
         fn reap(&mut self) -> anyhow::Result<Option<usize>> {
+            let backing = Backing::open(&self.target)?;
+            let adoption_id = backing.validate(&self.store)?;
             reap(
                 &self.config,
                 &self.store,
-                &self.target,
+                &backing,
+                adoption_id,
                 WINDOW,
                 &mut self.state,
             )
@@ -137,6 +140,156 @@ mod tests {
             self.target
                 .join("debug/build/serde/0123456789abcdef/fingerprint/lib-serde")
         }
+
+        fn rediscover(&self, target: &Path) {
+            let link = self.workspace.join("target");
+            fs::remove_file(&link).unwrap();
+            symlink(target, &link).unwrap();
+            let snapshot = crate::store::filesystem::snapshot_workspace_target(
+                &self.workspace,
+                &self.config.external_target_roots[0],
+                &[],
+            )
+            .unwrap();
+            assert!(
+                self.store
+                    .observe_external_target(
+                        &self.workspace,
+                        &self.config.external_target_roots[0],
+                        &[],
+                        &snapshot
+                    )
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn renamed_and_rediscovered_adoption_is_cleaned() {
+        let mut f = Fixture::new(true);
+        let adoption = f.store.list_adoptions().unwrap().remove(0);
+        let other = f.target.with_file_name("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("keep"), "another adoption").unwrap();
+        let other_adoption = f
+            .store
+            .adopt_external_target(&other, &f.config.external_target_roots)
+            .unwrap();
+        let moved = f.target.with_file_name("renamed");
+        let inode = fs::metadata(&f.target).unwrap().ino();
+        fs::rename(&f.target, &moved).unwrap();
+        f.rediscover(&moved);
+
+        f.config.external_target_reap_max_per_pass = 1;
+        assert!(super::run(&f.config, Trigger::Shutdown));
+        assert_eq!(
+            entries(&f.config.cache_dir.join("unit-watch-verified"))
+                .unwrap()
+                .len(),
+            1
+        );
+        std::thread::sleep(Duration::from_millis(1200));
+        let (path, result) =
+            reap_adoption(&f.config, &f.store, &adoption, WINDOW, &mut f.state).unwrap();
+        assert_eq!(path, moved);
+        assert!(result.unwrap() > 0);
+        assert!(entries(&moved).unwrap().is_empty());
+        assert_eq!(fs::metadata(&moved).unwrap().ino(), inode);
+        assert_eq!(fs::read_link(f.workspace.join("target")).unwrap(), moved);
+        assert!(f.workspace.join("target").is_dir());
+        let (_, result) =
+            reap_adoption(&f.config, &f.store, &other_adoption, WINDOW, &mut f.state).unwrap();
+        assert_eq!(result, None);
+        assert!(other.join("keep").exists());
+    }
+
+    #[test]
+    fn replaced_original_path_never_cleans_another_adoption() {
+        let mut f = Fixture::new(true);
+        let adoption = f.store.list_adoptions().unwrap().remove(0);
+        let other = f.target.with_file_name("other");
+        let other_fingerprint =
+            other.join("debug/build/serde/0123456789abcdef/fingerprint/lib-serde");
+        fs::create_dir_all(other_fingerprint.parent().unwrap()).unwrap();
+        fs::copy(f.fingerprint(), &other_fingerprint).unwrap();
+        let old =
+            filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(3600));
+        filetime::set_file_times(&other_fingerprint, old, old).unwrap();
+        for lock in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
+            fs::write(other.join("debug").join(lock), "").unwrap();
+        }
+        let other_adoption = f
+            .store
+            .adopt_external_target(&other, &f.config.external_target_roots)
+            .unwrap();
+        assert_ne!(adoption.id, other_adoption.id);
+        let moved = f.target.with_file_name("renamed");
+        fs::rename(&f.target, &moved).unwrap();
+        fs::rename(&other, &f.target).unwrap();
+        f.rediscover(&moved);
+
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        let (path, result) =
+            reap_adoption(&f.config, &f.store, &adoption, WINDOW, &mut f.state).unwrap();
+        assert!(f.fingerprint().exists(), "another adoption was cleaned");
+        assert_eq!(path, moved);
+        assert_eq!(result, None);
+        std::thread::sleep(Duration::from_millis(1200));
+        let (_, result) =
+            reap_adoption(&f.config, &f.store, &adoption, WINDOW, &mut f.state).unwrap();
+        assert!(result.unwrap() > 0);
+        assert!(entries(&moved).unwrap().is_empty());
+        assert!(f.fingerprint().exists());
+    }
+
+    #[test]
+    fn historical_path_can_now_belong_to_the_current_adoption() {
+        let mut f = Fixture::new(true);
+        let adoption = f.store.list_adoptions().unwrap().remove(0);
+        let other = f.target.with_file_name("other");
+        fs::create_dir(&other).unwrap();
+        f.store
+            .adopt_external_target(&other, &f.config.external_target_roots)
+            .unwrap();
+        f.rediscover(&other);
+        let moved = f.target.with_file_name("moved");
+        let other_moved = f.target.with_file_name("other-moved");
+        fs::rename(&f.target, &moved).unwrap();
+        fs::rename(&other, &other_moved).unwrap();
+        fs::rename(&moved, &other).unwrap();
+
+        let (path, result) =
+            reap_adoption(&f.config, &f.store, &adoption, WINDOW, &mut f.state).unwrap();
+        assert_eq!(path, other);
+        assert_eq!(result, None);
+        assert!(other_moved.is_dir());
+    }
+
+    #[test]
+    fn stale_observation_does_not_authorize_another_adoption() {
+        let mut f = Fixture::new(true);
+        let adoption = f.store.list_adoptions().unwrap().remove(0);
+        let other = f.target.with_file_name("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("keep"), "another adoption").unwrap();
+        f.store
+            .adopt_external_target(&other, &f.config.external_target_roots)
+            .unwrap();
+        let observed = f.target.with_file_name("observed");
+        let unobserved = f.target.with_file_name("unobserved");
+        fs::rename(&f.target, &observed).unwrap();
+        f.rediscover(&observed);
+        fs::rename(&observed, &unobserved).unwrap();
+        fs::rename(&other, &observed).unwrap();
+
+        assert!(reap_adoption(&f.config, &f.store, &adoption, WINDOW, &mut f.state).is_err());
+        assert!(observed.join("keep").exists());
+        assert!(
+            unobserved
+                .join("debug/build/serde/0123456789abcdef/fingerprint/lib-serde")
+                .exists()
+        );
     }
 
     #[test]

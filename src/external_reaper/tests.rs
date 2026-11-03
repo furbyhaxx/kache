@@ -246,6 +246,20 @@ mod tests {
     }
 
     #[test]
+    fn restarting_state_preserves_the_cargo_idle_window() {
+        let mut f = Fixture::new(true);
+        assert_eq!(f.reap().unwrap(), None);
+        let records = f.config.cache_dir.join("unit-watch-verified");
+        assert_eq!(entries(&records).unwrap().len(), 1);
+        std::thread::sleep(Duration::from_millis(300));
+        f.state = State::new();
+        std::thread::sleep(Duration::from_millis(900));
+        assert!(f.reap().unwrap().is_some());
+        assert!(!f.fingerprint().exists());
+        assert!(f.workspace.join("target").is_dir());
+    }
+
+    #[test]
     fn readoption_restarts_the_idle_window() {
         if isolated("readoption_restarts_the_idle_window") {
             return;
@@ -318,24 +332,19 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_reads_and_epoch_changes_restart_the_window() {
-        if isolated("fingerprint_reads_and_epoch_changes_restart_the_window") {
+    fn fingerprint_reads_restart_the_window() {
+        if isolated("fingerprint_reads_restart_the_window") {
             return;
         }
         let mut active = Fixture::new(true);
-        let mut changed = Fixture::new(true);
         if !unit_prune::verified_shows_reads(&active.target).unwrap() {
             return;
         }
         assert_eq!(active.reap().unwrap(), None);
-        assert_eq!(changed.reap().unwrap(), None);
         std::thread::sleep(Duration::from_millis(1200));
         fs::read(active.fingerprint()).unwrap();
-        changed.state = State::new();
         assert_eq!(active.reap().unwrap(), None);
-        assert_eq!(changed.reap().unwrap(), None);
         assert!(active.fingerprint().exists());
-        assert!(changed.fingerprint().exists());
     }
 
     #[test]

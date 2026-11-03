@@ -1023,13 +1023,15 @@ fn verified_profile(
             }
         }
     }
-    for (present, dir) in [(has_deps, deps), (has_examples, examples)] {
-        if present {
-            for output in verified_entries(&dir, budget)? {
-                budget.check()?;
-                let metadata = std::fs::symlink_metadata(&output).ok()?;
-                if metadata.is_symlink() && !practical {
-                    return None;
+    if !practical {
+        for (present, dir) in [(has_deps, deps), (has_examples, examples)] {
+            if present {
+                for output in verified_entries(&dir, budget)? {
+                    budget.check()?;
+                    let metadata = std::fs::symlink_metadata(&output).ok()?;
+                    if metadata.is_symlink() {
+                        return None;
+                    }
                 }
             }
         }
@@ -1995,6 +1997,70 @@ mod tests {
                 true
             )
             .is_none()
+        );
+        uptime.set(uptime.get() + window);
+        assert!(
+            verified_watch_with_policy(
+                &cache,
+                &target,
+                start + window,
+                SystemTime::UNIX_EPOCH,
+                window,
+                &ops,
+                true
+            )
+            .is_some()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn practical_watch_arms_large_output_directories_within_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let target = dir.path().join("target");
+        per_unit_profile(&target.join("debug"));
+        set_times(&target, ago(40));
+        let deps = target.join("debug/deps");
+        std::fs::create_dir(&deps).unwrap();
+        for index in 0..45_000 {
+            std::fs::write(deps.join(format!("output-{index}")), []).unwrap();
+        }
+        let start = SystemTime::now();
+        let uptime = std::cell::Cell::new(Duration::from_secs(DAY));
+        let limit = VerifiedWatchBudget {
+            max_entries: 200_000,
+            max_duration: Duration::from_secs(5),
+        };
+        let ops = VerifiedOps {
+            epoch: b"adoption",
+            limits: VerifiedWatchLimits {
+                observation: limit,
+                final_check: limit,
+            },
+            boot: &|| Some("boot-a".into()),
+            uptime: &|| Some(uptime.get()),
+            probe: &|_| Ok(true),
+            arm: &verified_arm_file,
+            read: &|file, _| simulated_read(file),
+            write: &write_verified,
+        };
+        let window = Duration::from_secs(1);
+        assert!(
+            verified_watch_with_policy(
+                &cache,
+                &target,
+                start,
+                SystemTime::UNIX_EPOCH,
+                window,
+                &ops,
+                true
+            )
+            .is_none()
+        );
+        assert!(
+            verified_record(&cache, &target).exists(),
+            "watch was not armed"
         );
         uptime.set(uptime.get() + window);
         assert!(

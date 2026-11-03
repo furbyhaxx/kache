@@ -44,6 +44,7 @@ mod linux {
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
+    const EPOCH_PREFIX: &[u8] = b"kache-external-target-reaper";
     const LIMITS: VerifiedWatchLimits = VerifiedWatchLimits {
         observation: VerifiedWatchBudget {
             max_entries: 200_000,
@@ -64,7 +65,7 @@ mod linux {
     impl State {
         fn new() -> Self {
             Self {
-                epoch: format!("{}:{:?}", std::process::id(), SystemTime::now()).into_bytes(),
+                epoch: EPOCH_PREFIX.to_vec(),
                 last: None,
                 cursor: 0,
             }

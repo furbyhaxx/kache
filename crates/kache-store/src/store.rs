@@ -5356,13 +5356,56 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         Ok(())
     }
 
+    fn external_inventory_directory(&self, create: bool) -> Result<PathBuf> {
+        let runtime = &self.config.runtime_dir;
+        if runtime != &self.config.cache_dir {
+            match fs::symlink_metadata(runtime.join(EXTERNAL_TARGET_INVENTORY_DB)) {
+                Ok(_) => return Ok(runtime.clone()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            let legacy = &self.config.cache_dir;
+            let private_legacy = || -> Result<()> {
+                inventory_private_metadata(&fs::metadata(legacy)?, legacy, true)?;
+                let database = legacy.join(EXTERNAL_TARGET_INVENTORY_DB);
+                inventory_private_metadata(&fs::symlink_metadata(&database)?, &database, false)?;
+                for name in EXTERNAL_TARGET_INVENTORY_FILES {
+                    let path = legacy.join(name);
+                    match fs::symlink_metadata(&path) {
+                        Ok(metadata) => inventory_private_metadata(&metadata, &path, false)?,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Ok(())
+            };
+            // Keep the original lock namespace rather than moving a live SQLite family.
+            if private_legacy().is_ok() {
+                return Ok(legacy.clone());
+            }
+        }
+        if create {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(runtime)
+                .with_context(|| format!("creating inventory directory {}", runtime.display()))?;
+        }
+        Ok(runtime.clone())
+    }
+
     /// Peek at the next external inventory pass without creating its database.
     ///
     /// A writable store recovers or migrates an existing inventory; a read-only
     /// store never modifies it. A missing database has not reserved a pass yet.
     pub fn next_external_inventory_turn(&self) -> Result<u64> {
         let Some(db) = open_external_target_inventory_mode(
-            &self.config.cache_dir,
+            &self.external_inventory_directory(false)?,
             !self.read_only,
             false,
             || {},
@@ -5405,7 +5448,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if std::time::Instant::now() >= deadline {
             return Ok(None);
         }
-        let db = open_external_target_inventory(&self.config.cache_dir, true)?
+        let db = open_external_target_inventory(&self.external_inventory_directory(true)?, true)?
             .context("inventory database was not created")?;
         if std::time::Instant::now() >= deadline {
             return Ok(None);
@@ -5510,7 +5553,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 .as_ref()
                     == Some(snapshot)
         };
-        let db = open_external_target_inventory(&self.config.cache_dir, true)?
+        let db = open_external_target_inventory(&self.external_inventory_directory(true)?, true)?
             .context("inventory database was not created")?;
         let transaction =
             rusqlite::Transaction::new_unchecked(&db.db, rusqlite::TransactionBehavior::Immediate)?;
@@ -5624,8 +5667,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 .ok_or_else(|| ExternalTargetAdoptionError::DifferentFilesystem {
                     path: path.to_path_buf(),
                 })?;
-            let db = open_external_target_inventory(&self.config.cache_dir, true)?
-                .context("inventory database was not created")?;
+            let db =
+                open_external_target_inventory(&self.external_inventory_directory(true)?, true)?
+                    .context("inventory database was not created")?;
             let transaction = rusqlite::Transaction::new_unchecked(
                 &db.db,
                 rusqlite::TransactionBehavior::Immediate,
@@ -5729,8 +5773,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// Returns a typed not-found error or an inventory access or write failure.
     pub fn release_adoption(&self, id: i64) -> ExternalTargetAdoptionResult<()> {
         self.refuse_write("release an external target adoption")?;
-        let Some(db) =
-            open_external_target_inventory_mode(&self.config.cache_dir, true, false, || {})?
+        let Some(db) = open_external_target_inventory_mode(
+            &self.external_inventory_directory(false)?,
+            true,
+            false,
+            || {},
+        )?
         else {
             return Err(ExternalTargetAdoptionError::NotFound {
                 path: None,
@@ -5760,8 +5808,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         #[cfg(target_os = "linux")]
         {
             let backing = AdoptionBacking::open(path)?;
-            let Some(db) =
-                open_external_target_inventory_mode(&self.config.cache_dir, true, false, || {})?
+            let Some(db) = open_external_target_inventory_mode(
+                &self.external_inventory_directory(false)?,
+                true,
+                false,
+                || {},
+            )?
             else {
                 return Err(ExternalTargetAdoptionError::NotFound {
                     path: Some(path.to_path_buf()),
@@ -5818,7 +5870,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     ///
     /// Reports malformed records or inventory access failures.
     pub fn list_adoptions(&self) -> ExternalTargetAdoptionResult<Vec<ExternalTargetAdoption>> {
-        let Some(db) = open_external_target_inventory(&self.config.cache_dir, false)? else {
+        let Some(db) =
+            open_external_target_inventory(&self.external_inventory_directory(false)?, false)?
+        else {
             return Ok(Vec::new());
         };
         let generation: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -5844,7 +5898,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         &self,
         file: &fs::File,
     ) -> ExternalTargetAdoptionResult<Option<ExternalTargetAdoption>> {
-        let Some(db) = open_external_target_inventory(&self.config.cache_dir, false)? else {
+        let Some(db) =
+            open_external_target_inventory(&self.external_inventory_directory(false)?, false)?
+        else {
             return Ok(None);
         };
         let generation: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -5871,12 +5927,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// These are historical snapshots, not proof that the paths remain valid.
     /// An existing inventory without a coordination lock cannot be listed until
     /// a writer creates the lock; read-only listing never creates it. Inventory
-    /// access requires an owner-private cache directory and Unix permissions.
+    /// access requires an owner-private runtime directory and Unix permissions.
     /// Unique mount IDs permit isolated per-cache gates; where unavailable,
     /// process-wide coordination is retained. This covers cooperating processes
     /// in a static namespace, not arbitrary same-UID path or mount changes.
     pub fn external_target_observations(&self) -> Result<Vec<ExternalTargetObservation>> {
-        let Some(db) = open_external_target_inventory(&self.config.cache_dir, false)? else {
+        let Some(db) =
+            open_external_target_inventory(&self.external_inventory_directory(false)?, false)?
+        else {
             return Ok(Vec::new());
         };
         let mut stmt = db.prepare(

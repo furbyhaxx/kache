@@ -2170,6 +2170,7 @@ fn probe_connection_refuses_writes() {
 fn test_config(dir: &Path) -> Config {
     Config {
         cache_dir: dir.to_path_buf(),
+        runtime_dir: dir.to_path_buf(),
         max_size: 1024 * 1024,
         gc_evict_shared: false,
         upload_spool_max_jobs: 65_536,
@@ -4791,6 +4792,172 @@ mod external_target_inventory {
 
     fn unsupported_inventory_mount(_: &fs::File) -> std::io::Result<u64> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_target_inventory_uses_private_runtime_with_shared_store() {
+        let _serial = serialize_inventory_tests();
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut f = Fixture::new();
+        f.store.config.runtime_dir = f.temp.path().join("runtime");
+        fs::set_permissions(
+            &f.store.config.cache_dir,
+            fs::Permissions::from_mode(0o2770),
+        )
+        .unwrap();
+        assert!(f.store.list_adoptions().unwrap().is_empty());
+        assert!(!f.store.config.runtime_dir.exists());
+        let snapshot = f.snapshot(&f.workspace);
+        assert!(f.observe(&f.workspace, &snapshot));
+        let adoption = f
+            .store
+            .adopt_external_target(
+                &f.workspace.join("target"),
+                std::slice::from_ref(&f.allowed),
+            )
+            .unwrap();
+        assert_eq!(f.store.list_adoptions().unwrap(), vec![adoption.clone()]);
+        let backing = fs::File::open(&f.backing).unwrap();
+        assert_eq!(
+            f.store.verify_adoption(&backing).unwrap(),
+            Some(adoption.clone())
+        );
+        assert_eq!(f.store.external_target_observations().unwrap().len(), 1);
+        assert_eq!(f.store.next_external_inventory_turn().unwrap(), 0);
+        assert_eq!(
+            f.store
+                .reserve_external_inventory_turn(std::time::Instant::now() + Duration::from_secs(5))
+                .unwrap(),
+            Some(0)
+        );
+        f.store.release_external_target(&f.backing).unwrap();
+        let adoption = f
+            .store
+            .adopt_external_target(
+                &f.workspace.join("target"),
+                std::slice::from_ref(&f.allowed),
+            )
+            .unwrap();
+        f.store.release_adoption(adoption.id).unwrap();
+        assert!(f.store.list_adoptions().unwrap().is_empty());
+        assert_eq!(
+            fs::metadata(&f.store.config.runtime_dir).unwrap().mode() & 0o7777,
+            0o700
+        );
+        for name in EXTERNAL_TARGET_INVENTORY_FILES {
+            assert!(!f.store.config.cache_dir.join(name).exists());
+            let path = f.store.config.runtime_dir.join(name);
+            if path.exists() {
+                assert_eq!(fs::metadata(path).unwrap().mode() & 0o7777, 0o600);
+            }
+        }
+        for name in [EXTERNAL_TARGET_INVENTORY_DB, EXTERNAL_TARGET_INVENTORY_LOCK] {
+            assert!(f.store.config.runtime_dir.join(name).is_file());
+        }
+        assert_eq!(
+            fs::metadata(&f.store.config.cache_dir).unwrap().mode() & 0o7777,
+            0o2770
+        );
+    }
+
+    #[test]
+    fn external_target_inventory_keeps_private_legacy_location_until_runtime_inventory_exists() {
+        let _serial = serialize_inventory_tests();
+        let mut f = Fixture::new();
+        let snapshot = f.snapshot(&f.workspace);
+        assert!(f.observe(&f.workspace, &snapshot));
+        assert!(f.inventory_path().exists());
+        #[cfg(target_os = "linux")]
+        let adoption = f
+            .store
+            .adopt_external_target(&f.backing, std::slice::from_ref(&f.allowed))
+            .unwrap();
+        f.store.config.runtime_dir = f.temp.path().join("runtime");
+        assert_eq!(f.store.external_target_observations().unwrap().len(), 1);
+        #[cfg(target_os = "linux")]
+        assert_eq!(f.store.list_adoptions().unwrap(), vec![adoption]);
+        assert_eq!(
+            f.store
+                .reserve_external_inventory_turn(std::time::Instant::now() + Duration::from_secs(5))
+                .unwrap(),
+            Some(0)
+        );
+        assert!(!f.store.config.runtime_dir.exists());
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&f.store.config.runtime_dir)
+            .unwrap();
+        drop(open_external_target_inventory(&f.store.config.runtime_dir, true).unwrap());
+        assert!(f.store.external_target_observations().unwrap().is_empty());
+        assert!(f.store.list_adoptions().unwrap().is_empty());
+        assert_eq!(f.store.next_external_inventory_turn().unwrap(), 0);
+    }
+
+    #[test]
+    fn external_target_inventory_refuses_insecure_runtime_without_chmod() {
+        let _serial = serialize_inventory_tests();
+        use std::os::unix::fs::PermissionsExt;
+        let mut f = Fixture::new();
+        f.store.config.runtime_dir = f.temp.path().join("runtime");
+        fs::create_dir(&f.store.config.runtime_dir).unwrap();
+        fs::set_permissions(
+            &f.store.config.runtime_dir,
+            fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+        let snapshot = f.snapshot(&f.workspace);
+        assert!(
+            f.store
+                .observe_external_target(&f.workspace, &f.allowed, &[], &snapshot)
+                .is_err()
+        );
+        assert_eq!(
+            fs::metadata(&f.store.config.runtime_dir).unwrap().mode() & 0o7777,
+            0o750
+        );
+        assert!(
+            !f.store
+                .config
+                .runtime_dir
+                .join(EXTERNAL_TARGET_INVENTORY_DB)
+                .exists()
+        );
+        assert!(!f.inventory_path().exists());
+    }
+
+    #[test]
+    fn external_target_inventory_ignores_insecure_legacy_location() {
+        let _serial = serialize_inventory_tests();
+        use std::os::unix::fs::PermissionsExt;
+        for insecure_directory in [false, true] {
+            let mut f = Fixture::new();
+            let snapshot = f.snapshot(&f.workspace);
+            assert!(f.observe(&f.workspace, &snapshot));
+            f.store.config.runtime_dir = f.temp.path().join("runtime");
+            if insecure_directory {
+                fs::set_permissions(
+                    &f.store.config.cache_dir,
+                    fs::Permissions::from_mode(0o2770),
+                )
+                .unwrap();
+            } else {
+                fs::set_permissions(f.inventory_path(), fs::Permissions::from_mode(0o640)).unwrap();
+            }
+            let before = ro_tree_snapshot(&f.store.config.cache_dir);
+            assert!(f.store.external_target_observations().unwrap().is_empty());
+            assert!(f.observe(&f.workspace, &snapshot));
+            assert!(
+                f.store
+                    .config
+                    .runtime_dir
+                    .join(EXTERNAL_TARGET_INVENTORY_DB)
+                    .is_file()
+            );
+            assert_eq!(ro_tree_snapshot(&f.store.config.cache_dir), before);
+        }
     }
 
     #[cfg(target_os = "linux")]

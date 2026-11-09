@@ -2082,17 +2082,33 @@ fn targets_adoption_commands_handle_paths_and_stale_ids() {
     std::fs::write(backing.join("keep"), b"preserve").unwrap();
     symlink(&backing, workspace.join("target")).unwrap();
     configure_external_target_fixture(&e, &storage);
+    let command = || {
+        let mut command = e.cmd();
+        command.env_remove("KACHE_RUNTIME_DIR");
+        command
+    };
+    let runtime = e.home.join("runtime");
+    let config_path = e.cache.join("config.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(
+        &config_path,
+        format!(
+            "{config}runtime_dir = {}\n",
+            serde_json::to_string(&runtime).unwrap()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    std::fs::set_permissions(&e.cache, std::fs::Permissions::from_mode(0o2770)).unwrap();
 
-    let no_consent = e
-        .cmd()
+    let no_consent = command()
         .args(["targets", "adopt"])
         .arg(&workspace)
         .output()
         .unwrap();
     assert!(!no_consent.status.success());
     assert!(String::from_utf8_lossy(&no_consent.stderr).contains("--yes"));
-    let adopt = e
-        .cmd()
+    let adopt = command()
         .env_remove("KACHE_TARGET_IDLE_HOURS")
         .args(["targets", "adopt", "--yes"])
         .arg(&workspace)
@@ -2109,10 +2125,19 @@ fn targets_adoption_commands_handle_paths_and_stale_ids() {
     let consent = adopt["consent"].as_str().unwrap();
     assert!(consent.contains("currently 12 hours"));
     assert!(consent.contains("Changing the configuration later"));
+    for name in [
+        "external-target-inventory.db",
+        "external-target-inventory.lock",
+    ] {
+        assert!(!e.cache.join(name).exists());
+        assert_eq!(
+            std::fs::metadata(runtime.join(name)).unwrap().mode() & 0o7777,
+            0o600
+        );
+    }
     let first_id = adopt["adoption"]["id"].as_i64().unwrap();
     assert_eq!(adopt["adoption"]["backing_path"], backing.to_str().unwrap());
-    let list = e
-        .cmd()
+    let list = command()
         .args(["targets", "adoptions", "--json"])
         .output()
         .unwrap();
@@ -2123,14 +2148,13 @@ fn targets_adoption_commands_handle_paths_and_stale_ids() {
         list["adoptions"][0]["backing_path"],
         backing.to_str().unwrap()
     );
-    let human = e.cmd().args(["targets", "adoptions"]).output().unwrap();
+    let human = command().args(["targets", "adoptions"]).output().unwrap();
     assert!(human.status.success());
     let human = String::from_utf8(human.stdout).unwrap();
     assert!(!human.contains('\u{1b}'));
     assert!(human.contains("\\u{1b}[2J\\n"), "{human:?}");
 
-    let release = e
-        .cmd()
+    let release = command()
         .args(["targets", "release"])
         .arg(&workspace)
         .arg("--json")
@@ -2144,8 +2168,7 @@ fn targets_adoption_commands_handle_paths_and_stale_ids() {
     let config_path = e.cache.join("config.toml");
     let config = std::fs::read_to_string(&config_path).unwrap();
     std::fs::write(&config_path, format!("{config}target_idle_hours = 3\n")).unwrap();
-    let adopt = e
-        .cmd()
+    let adopt = command()
         .env_remove("KACHE_TARGET_IDLE_HOURS")
         .args(["targets", "adopt", "--yes"])
         .arg(&backing)
@@ -2169,12 +2192,11 @@ fn targets_adoption_commands_handle_paths_and_stale_ids() {
     let moved = storage.join("moved");
     std::fs::rename(&backing, &moved).unwrap();
     std::fs::create_dir(&backing).unwrap();
-    e.cmd()
+    command()
         .args(["targets", "release", &second_id.to_string()])
         .assert()
         .success();
-    let list = e
-        .cmd()
+    let list = command()
         .args(["targets", "adoptions", "--json"])
         .output()
         .unwrap();
@@ -2283,6 +2305,7 @@ fn targets_adoption_status_reports_verified_identity_in_human_and_json() {
     let store =
         kache_store::ArtifactStore::<ExternalTargetTestPolicy>::open(kache_store::config::Config {
             cache_dir: e.cache.clone(),
+            runtime_dir: e.cache.clone(),
             max_size: 1024 * 1024,
             gc_evict_shared: false,
             upload_spool_max_jobs: 65_536,

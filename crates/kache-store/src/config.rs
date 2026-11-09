@@ -4,6 +4,8 @@ use std::path::PathBuf;
 #[derive(Clone, Debug)]
 pub struct Config {
     pub cache_dir: PathBuf,
+    /// Per-user private directory for external-target inventory and runtime state.
+    pub runtime_dir: PathBuf,
     pub max_size: u64,
     pub gc_evict_shared: bool,
     pub upload_spool_max_jobs: usize,

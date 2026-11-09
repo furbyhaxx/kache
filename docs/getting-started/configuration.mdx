@@ -71,7 +71,7 @@ local_max_size = "200GiB"
 | --- | --- | --- | --- |
 | `KACHE_CACHE_DIR` | `cache.local_store` | OS cache directory | Persistent store |
 | `KACHE_TRUST_DOMAIN` | none | unset | Isolate the local store under `<cache dir>/<label>/`; a runtime dir left at its default moves with it. The label is one path component of up to 64 characters from `[A-Za-z0-9._-]`, and not `.` or `..`. Invalid labels are ignored with a warning. Do not set this on public or fork jobs. |
-| `KACHE_RUNTIME_DIR` | `cache.runtime_dir` | local store | Socket, locks, logs, state, and session markers |
+| `KACHE_RUNTIME_DIR` | `cache.runtime_dir` | local store | Per-user socket, locks, logs, state, session markers, and private external-target inventory |
 | `KACHE_READONLY_STORE` | `cache.readonly_store` | unset | Another store on this machine to read after the local one, never written. See [Read-only store](#read-only-store). |
 | none | `cache.volumes` | unset | Volume-local store shards, e.g. `[cache.volumes] "D:" = "D:/kache-store"`. Builds on a mapped volume share inodes there instead of copying across mounts. Unmapped volumes use the main store. GC sweeps each shard with its own budget; see [Volume shards](#volume-shards). |
 | `KACHE_SOCKET_PATH` | none | `<runtime_dir>/daemon.sock` | Absolute daemon endpoint override |
@@ -115,7 +115,9 @@ external_target_roots = ["/mnt/cache/targets"]
 
 Each path must be absolute. Roots need not exist when the config loads; snapshot checks resolve and verify them when used. During quiet discovery, Kache records up to eight ignored worktree target symlinks per pass as historical observations. Discovery is incremental and does not claim to find every alias. Listing a root or observing a link neither adopts nor deletes anything.
 
-On Unix, inventory requires a cache directory owned by the effective user, with no group or other permissions and no special mode bits (for example, mode `0700`). Kache does not change permissions on an existing cache. If this requirement is not met, inventory cannot record observations; an empty inventory does not mean that no external targets exist. External target snapshots are supported on Linux and Android.
+External-target inventory and adoption consent live in `cache.runtime_dir`, which defaults to the local store. Reusing this per-user state directory avoids another configuration key. On Unix, the directory must be owned by the effective user, with no group or other permissions and no special mode bits (for example, mode `0700`); inventory files are private (`0600`). Kache creates a missing runtime directory privately but does not change permissions on an existing directory. For a group-shared local store, explicitly set `cache.runtime_dir` to a separate private directory for each user; blobs and `index.db` remain shared.
+
+When no inventory exists in the runtime directory, Kache continues using an existing inventory in the old local-store location only if that directory and its inventory files are private and owned by the effective user. It keeps the original files and coordination locks in place rather than moving a live SQLite database. An inventory already present in the runtime directory takes precedence. If directory privacy requirements are not met, inventory cannot record observations; an empty inventory does not mean that no external targets exist. External target snapshots are supported on Linux and Android.
 
 On macOS the default store is `~/Library/Caches/kache`; on Linux it is `$XDG_CACHE_HOME/kache` or `~/.cache/kache`; on Windows it is under `%LOCALAPPDATA%`.
 

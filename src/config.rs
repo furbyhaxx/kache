@@ -572,10 +572,10 @@ pub struct Config {
     /// `0` disables the idle rule. Set via `KACHE_AUTO_CLEAN_IDLE_TARGETS_HOURS`
     /// or `[cache] auto_clean_idle_targets_hours`.
     pub auto_clean_idle_targets_hours: Option<u64>,
-    /// Manual target cleanup age in hours; defaults to 12, minimum 1.
+    /// Manual and adopted external target cleanup age in hours; defaults to 12, minimum 1.
     pub target_idle_hours: u64,
     pub(crate) target_cleanup_config_valid: bool,
-    /// Whether adopted external targets may be reaped when supported.
+    /// Opt in to Linux quarantine-based cleanup of adopted external target contents.
     #[allow(dead_code)]
     pub external_target_reap: bool,
     /// Maximum adopted external targets to reap per pass; minimum 1.

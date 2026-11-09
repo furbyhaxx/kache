@@ -85,10 +85,10 @@ local_max_size = "200GiB"
 | `KACHE_AUTO_SHARE_TARGET_FILES` | `cache.auto_share_target_files` | `true` | Let the daemon replace target files that are full copies of stored blobs with clones of those blobs. See [Target directory cleanup](#target-directory-cleanup). |
 | `KACHE_AUTO_CLEAN_IDLE_TARGETS_DAYS` | `cache.auto_clean_idle_targets_days` | `0` | Let the daemon also remove target directories no build has used for this many days; `0` disables it |
 | `KACHE_AUTO_CLEAN_IDLE_TARGETS_HOURS` | `cache.auto_clean_idle_targets_hours` | unset | Set the automatic idle-target age in hours, overriding days; `0` disables the idle rule |
-| `KACHE_TARGET_IDLE_HOURS` | `cache.target_idle_hours` | `12` | Manual `kache clean` idle age in hours; minimum `1` |
-| `KACHE_EXTERNAL_TARGET_REAP` | `cache.external_target_reap` | `false` | Reserved for automatic cleanup of adopted external targets; this version does not implement it |
-| `KACHE_EXTERNAL_TARGET_REAP_MAX_PER_PASS` | `cache.external_target_reap_max_per_pass` | `4` | Maximum external targets per pass when implemented; minimum `1` |
-| `KACHE_EXTERNAL_TARGET_REAP_INTERVAL_MINUTES` | `cache.external_target_reap_interval_minutes` | `60` | External cleanup interval when implemented, in minutes; minimum `5` |
+| `KACHE_TARGET_IDLE_HOURS` | `cache.target_idle_hours` | `12` | Manual `kache clean` and adopted external reaper idle age in hours; minimum `1` |
+| `KACHE_EXTERNAL_TARGET_REAP` | `cache.external_target_reap` | `false` | Enable Linux quarantine-based cleanup of explicitly adopted external target contents |
+| `KACHE_EXTERNAL_TARGET_REAP_MAX_PER_PASS` | `cache.external_target_reap_max_per_pass` | `4` | Maximum adopted external targets checked per pass; minimum `1` |
+| `KACHE_EXTERNAL_TARGET_REAP_INTERVAL_MINUTES` | `cache.external_target_reap_interval_minutes` | `60` | External cleanup interval in minutes; minimum `5` |
 | `KACHE_AUTO_RECOVER_MIN_FREE_BYTES` | `cache.auto_recover_min_free_bytes` | `10737418240` (10 GiB); `0` in CI | Below this many free bytes, builds evict eligible cache entries; `0` disables recovery. See [Target directory cleanup](#target-directory-cleanup). |
 | `KACHE_AUTO_RECOVER_TARGETS` | `cache.auto_recover_targets` | `false` | Below the free-space floor, also remove idle target directories when the machine is quiet. `kache init` offers to turn it on. See [Target directory cleanup](#target-directory-cleanup). |
 | none | `cache.external_target_roots` | `[]` | Absolute external target roots for inventory and adoption filesystem checks. Paths need not exist when the config loads; listing them grants no consent and deletes nothing. |
@@ -306,7 +306,30 @@ The automatic idle rule is off by default. `cache.auto_clean_idle_targets_hours 
 
 Manual `kache clean` instead uses `cache.target_idle_hours` (default 12, minimum 1), unless `--stale` supplies a window. It does not change the automatic tracked-target rule. Manual selection uses the last recorded compiler activity: a no-op Cargo command can leave it unchanged even on a filesystem that records access times. A recently used target can therefore be selected as stale. Cargo locks and cooperating Kache leases do not protect every running consumer; review and stop all consumers before deleting a target. Do not enable automatic idle-target cleanup until no-op commands are tracked reliably.
 
-The `external_target_reap` settings reserve an opt-in, per-pass limit and interval for a future adopted-external cleanup implementation. They do not enable deletion in this version. If a config file cannot be read or parsed, or the new cleanup settings are invalid, automatic target cleanup is disabled for the run and an error is logged; compiler caching continues. Manual tracked-target cleanup using the default idle window also refuses to run until the config is fixed, so it cannot use an unintended window.
+#### Adopted external target reaping
+
+On Linux, `cache.external_target_reap = true` is ready to enable for explicitly adopted external backings. It remains off by default. Adoption and an allowlisted `cache.external_target_roots` entry are required; inventory observations alone never authorize deletion. Quiet maintenance checks at most `cache.external_target_reap_max_per_pass` backings (default 4) per `cache.external_target_reap_interval_minutes` (default 60). The Cargo-idle threshold is `cache.target_idle_hours` (default 12), separate from tracked-target automatic cleanup ages.
+
+```toml
+[cache]
+external_target_roots = ["/mnt/cache/targets"]
+external_target_reap = true
+external_target_reap_max_per_pass = 4
+external_target_reap_interval_minutes = 60
+target_idle_hours = 12
+```
+
+After verifying adoption, Cargo inactivity, Cargo locks and readable `/proc` consumers, Kache holds its reservation and Cargo locks while moving each top-level entry into a same-filesystem `.kache-reap-<hex>` quarantine inside the backing. Renames use pinned directory descriptors and never replace existing names. The quarantine has mode `0700` and is excluded from ordinary Kache Cargo observations and lock searches; other processes' references into it still count as consumers. Cargo's original profile paths no longer reach the moved entries. The backing directory's inode, permissions and workspace `target` symlinks remain intact.
+
+Before recursively deleting the quarantine, Kache rechecks adoption, the original Cargo profile and lock identities at their new locations, newly appeared backing entries, and readable process cwd, executable, file descriptors and mappings under both the backing and quarantine. Failed admission restores moved entries without overwriting names. A conflicting recreated name leaves the original data quarantined and logs the reason. An intact rollback preserves the Cargo idle window when the locks, profiles and fingerprints remain unchanged; an ordinary non-Cargo consumer does not restart that clock.
+
+Quarantines carry a durable `user.kache.reap.v1` extended attribute tying them to the adoption and backing/quarantine inodes; the filesystem must support user extended attributes. At the next scheduled quiet pass, including after restart, verified leftovers are restored if the original names are free and lock/consumer checks permit it. Recovery never deletes their payload directly: restored contents must qualify for normal admission again. Legacy `.kache-reaping-*` asides, unverified quarantines, occupied original names and unverifiable recovery checks retain the data and block cleanup of that backing. Review retained directories manually with consumers stopped; do not remove an aside just to unblock maintenance.
+
+**Safety limit:** Lock + procfs scan + rename is best-effort admission, not a reference barrier. Consumers hidden by procfs permissions or other mount namespaces can be missed. A process retaining a directory reference can also open files after the final scan. Where fingerprints or access times cannot be observed, Cargo activity between passes can be missed. Enable reaping only for disposable build outputs under these limits; a FUSE reference barrier is not implemented.
+
+If a config file cannot be read or parsed, or the cleanup settings are invalid, automatic target cleanup is disabled for the run and an error is logged; compiler caching continues. Manual tracked-target cleanup using the default idle window also refuses to run until the config is fixed, so it cannot use an unintended window.
+
+#### Tracked-target checks
 
 The daemon applies checks similar to `kache clean --yes`: it verifies the recorded target identity, rejects directories holding a `Cargo.toml` or `.git`, checks Cargo locks and cooperating Kache leases, and renames a directory aside before checking again. These checks do not establish that all direct consumers have stopped. A workspace counts as deleted only when looking it up finds nothing; a permission or network error does not count. The daemon log names each directory it removes and why.
 

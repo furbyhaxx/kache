@@ -1,10 +1,12 @@
 //! Best-effort cleanup of explicitly adopted external Cargo backing contents.
 //!
-//! Cargo locks, fingerprints, and readable process cwd, executable, fd and maps
-//! data reduce interference, but cannot exclude activity between checks or
-//! consumers hidden by procfs or another mount namespace. With no fingerprints
-//! or access times, Cargo use between passes can be missed. Non-Cargo consumers
-//! block removal without restarting the Cargo idle clock.
+//! Hold Cargo locks, quarantine children with fd-relative renames, then recheck
+//! adoption, lock identities and readable process cwd, executable, fd and maps
+//! before deletion. Failed admission restores names without replacement; verified
+//! crash leftovers are restored, while unverified asides are retained.
+//! This is not a reference barrier: activity after the final scan and consumers
+//! hidden by procfs or another mount namespace remain possible. Without readable
+//! fingerprints or access times, Cargo use between passes can be missed.
 
 use crate::{config::Config, maintenance::Trigger};
 

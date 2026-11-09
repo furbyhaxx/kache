@@ -87,6 +87,85 @@ mod tests {
         );
     }
 
+    #[test]
+    fn crash_quarantine_is_restored_before_another_idle_window() {
+        if isolated("crash_quarantine_is_restored_before_another_idle_window") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        fs::write(f.target.join("Cargo.toml"), "original root file").unwrap();
+        assert_eq!(f.reap().unwrap(), None);
+        let inode = fs::metadata(&f.target).unwrap().ino();
+        let link = fs::read_link(f.workspace.join("target")).unwrap();
+        {
+            let backing = Backing::open(&f.target).unwrap();
+            let quarantine =
+                Quarantine::create(&backing, backing.validate(&f.store).unwrap()).unwrap();
+            rename_entry(&backing.file, &quarantine.file, OsStr::new("debug")).unwrap();
+            quarantine.file.sync_all().unwrap();
+            backing.file.sync_all().unwrap();
+        }
+        f.state = State::new();
+        assert_eq!(f.reap().unwrap(), None);
+        assert_eq!(fs::read_to_string(f.fingerprint()).unwrap(), "fingerprint");
+        assert_eq!(
+            fs::read_to_string(f.target.join("Cargo.toml")).unwrap(),
+            "original root file"
+        );
+        assert_eq!(entries(&f.target).unwrap().len(), 2);
+        assert_eq!(fs::metadata(&f.target).unwrap().ino(), inode);
+        assert_eq!(fs::read_link(f.workspace.join("target")).unwrap(), link);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(f.reap().unwrap().is_some());
+        assert!(entries(&f.target).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unverified_quarantines_are_retained_without_touching_contents() {
+        if isolated("unverified_quarantines_are_retained_without_touching_contents") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        let quarantine = f.target.join(".kache-reap-deadbeef");
+        fs::create_dir(&quarantine).unwrap();
+        fs::write(quarantine.join("payload"), "unverified").unwrap();
+        assert!(
+            f.reap()
+                .unwrap_err()
+                .to_string()
+                .contains("provenance is unverified")
+        );
+        assert_eq!(
+            fs::read_to_string(quarantine.join("payload")).unwrap(),
+            "unverified"
+        );
+        assert!(f.fingerprint().exists());
+    }
+
+    #[test]
+    fn released_adoption_cannot_authorize_quarantine_recovery() {
+        if isolated("released_adoption_cannot_authorize_quarantine_recovery") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        let backing = Backing::open(&f.target).unwrap();
+        let adoption_id = backing.validate(&f.store).unwrap();
+        let quarantine = Quarantine::create(&backing, adoption_id).unwrap();
+        rename_entry(&backing.file, &quarantine.file, OsStr::new("debug")).unwrap();
+        f.store.release_adoption(adoption_id).unwrap();
+        f.store
+            .adopt_external_target(&f.target, &f.config.external_target_roots)
+            .unwrap();
+        assert!(
+            f.reap()
+                .unwrap_err()
+                .to_string()
+                .contains("provenance is unverified")
+        );
+        assert!(quarantine.pinned.join("debug").is_dir());
+        assert!(!f.target.join("debug").exists());
+    }
+
     fn isolated(name: &str) -> bool {
         if std::env::var_os("KACHE_REAPER_TEST_NAMESPACE").is_some() {
             return false;
@@ -790,8 +869,8 @@ mod tests {
     }
 
     #[test]
-    fn adopted_asides_are_disposable_but_sibling_names_are_kept() {
-        if isolated("adopted_asides_are_disposable_but_sibling_names_are_kept") {
+    fn unverified_asides_and_sibling_names_are_retained() {
+        if isolated("unverified_asides_and_sibling_names_are_retained") {
             return;
         }
         let mut f = Fixture::new(true);
@@ -801,11 +880,17 @@ mod tests {
         fs::create_dir(&sibling).unwrap();
         fs::write(inside.join("payload"), "disposable").unwrap();
         fs::write(sibling.join("payload"), "keep").unwrap();
-        assert_eq!(f.reap().unwrap(), None);
-        std::thread::sleep(Duration::from_millis(1200));
-        assert!(f.reap().unwrap().is_some());
-        assert!(!f.fingerprint().exists());
-        assert!(!inside.exists());
+        assert!(
+            f.reap()
+                .unwrap_err()
+                .to_string()
+                .contains("reap aside retained")
+        );
+        assert!(f.fingerprint().exists());
+        assert_eq!(
+            fs::read_to_string(inside.join("payload")).unwrap(),
+            "disposable"
+        );
         assert_eq!(fs::read_to_string(sibling.join("payload")).unwrap(), "keep");
         assert!(f.workspace.join("target").is_dir());
         let id = f.store.list_adoptions().unwrap()[0].id;

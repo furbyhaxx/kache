@@ -9,11 +9,8 @@
 use crate::{config::Config, maintenance::Trigger};
 
 pub(crate) fn is_quarantine_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str()
-        .and_then(|name| name.strip_prefix(".kache-reap-"))
-        .is_some_and(|suffix| {
-            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
+    let name = name.as_encoded_bytes();
+    name.starts_with(b".kache-reap-") || name.starts_with(b".kache-reaping-")
 }
 
 pub(crate) fn run(config: &Config, trigger: Trigger<'_>) -> bool {
@@ -419,7 +416,7 @@ mod linux {
     }
 
     impl Quarantine {
-        fn create(backing: &Backing) -> anyhow::Result<Self> {
+        fn create(backing: &Backing, adoption_id: i64) -> anyhow::Result<Self> {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
             let name = OsString::from(format!(".kache-reap-{:x}", now.as_nanos()));
             let c_name = CString::new(name.as_encoded_bytes())?;
@@ -429,6 +426,34 @@ mod linux {
                 "create quarantine: {}",
                 std::io::Error::last_os_error()
             );
+            let quarantine = Self::open(backing, name)?;
+            quarantine
+                .file
+                .set_permissions(fs::Permissions::from_mode(0o700))?;
+            let marker = quarantine.marker(backing, adoption_id)?;
+            // SAFETY: the live fd, static attribute name and marker buffer remain valid for this call.
+            let result = unsafe {
+                libc::fsetxattr(
+                    quarantine.file.as_raw_fd(),
+                    c"user.kache.reap.v1".as_ptr(),
+                    marker.as_ptr().cast(),
+                    marker.len(),
+                    libc::XATTR_CREATE,
+                )
+            };
+            if result != 0 {
+                let error = std::io::Error::last_os_error();
+                quarantine.validate(backing)?;
+                fs::remove_dir(backing.pinned.join(&quarantine.name))?;
+                return Err(error).context("record quarantine provenance");
+            }
+            quarantine.file.sync_all()?;
+            backing.file.sync_all()?;
+            Ok(quarantine)
+        }
+
+        fn open(backing: &Backing, name: OsString) -> anyhow::Result<Self> {
+            let c_name = CString::new(name.as_encoded_bytes())?;
             // SAFETY: openat receives a live parent and a NUL-terminated child name.
             let fd = unsafe {
                 libc::openat(
@@ -444,10 +469,45 @@ mod linux {
             );
             // SAFETY: openat returned an owned descriptor.
             let file = unsafe { File::from_raw_fd(fd) };
-            file.set_permissions(fs::Permissions::from_mode(0o700))?;
             let pinned = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
-            backing.file.sync_all()?;
             Ok(Self { file, name, pinned })
+        }
+
+        fn marker(&self, backing: &Backing, adoption_id: i64) -> anyhow::Result<Vec<u8>> {
+            let parent = backing.file.metadata()?;
+            let quarantine = self.file.metadata()?;
+            let mut marker = EPOCH_PREFIX.to_vec();
+            marker.extend_from_slice(&adoption_id.to_le_bytes());
+            for field in [
+                parent.dev(),
+                parent.ino(),
+                quarantine.dev(),
+                quarantine.ino(),
+            ] {
+                marker.extend_from_slice(&field.to_le_bytes());
+            }
+            Ok(marker)
+        }
+
+        fn verify_marker(&self, backing: &Backing, adoption_id: i64) -> anyhow::Result<()> {
+            let expected = self.marker(backing, adoption_id)?;
+            let mut marker = vec![0u8; expected.len()];
+            // SAFETY: the descriptor is live and the writable buffer has the specified length.
+            let size = unsafe {
+                libc::fgetxattr(
+                    self.file.as_raw_fd(),
+                    c"user.kache.reap.v1".as_ptr(),
+                    marker.as_mut_ptr().cast(),
+                    marker.len(),
+                )
+            };
+            ensure!(
+                size == marker.len() as isize
+                    && marker == expected
+                    && self.file.metadata()?.mode() & 0o7777 == 0o700,
+                "quarantine retained: recovery provenance is unverified"
+            );
+            Ok(())
         }
 
         fn validate(&self, backing: &Backing) -> anyhow::Result<()> {
@@ -490,6 +550,77 @@ mod linux {
             backing.file.sync_all()?;
             Ok(())
         }
+    }
+
+    fn recover(
+        config: &Config,
+        store: &Store,
+        backing: &Backing,
+        adoption_id: i64,
+    ) -> anyhow::Result<()> {
+        let paths = entries(&backing.pinned)?;
+        ensure!(
+            !paths.iter().any(|path| path
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b".kache-reaping-"))),
+            "reap aside retained: recovery provenance and exclusion are unverified"
+        );
+        let leftovers: Vec<_> = paths
+            .into_iter()
+            .filter(|path| path.file_name().is_some_and(is_quarantine_name))
+            .collect();
+        if leftovers.is_empty() {
+            return Ok(());
+        }
+        let _reservation = crate::target_use::try_exclusive(&config.cache_dir)?
+            .context("target-use reservation busy")?;
+        backing.file.try_lock()?;
+        let result = restore_leftovers(store, backing, adoption_id, leftovers);
+        backing.file.unlock()?;
+        result
+    }
+
+    fn restore_leftovers(
+        store: &Store,
+        backing: &Backing,
+        adoption_id: i64,
+        leftovers: Vec<PathBuf>,
+    ) -> anyhow::Result<()> {
+        for path in leftovers {
+            ensure!(backing.validate(store)? == adoption_id, "adoption changed");
+            let name = path
+                .file_name()
+                .context("missing quarantine name")?
+                .to_os_string();
+            let quarantine = Quarantine::open(backing, name)?;
+            quarantine.validate(backing)?;
+            quarantine.verify_marker(backing, adoption_id)?;
+            ensure!(
+                !crate::cli::target_in_use(&backing.path)
+                    && !crate::cli::target_in_use(&quarantine.pinned),
+                "quarantine retained: Cargo locks are held"
+            );
+            consumers_clear(
+                &backing.path,
+                &[backing.file.as_raw_fd(), quarantine.file.as_raw_fd()],
+            )?;
+            let mut names = Vec::new();
+            for entry in entries(&quarantine.pinned)? {
+                let name = entry.file_name().context("missing recovery entry name")?;
+                match fs::symlink_metadata(backing.pinned.join(name)) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => bail!(
+                        "quarantine retained: original name is occupied: {}",
+                        name.to_string_lossy()
+                    ),
+                }
+                names.push(name.to_os_string());
+            }
+            ensure!(backing.validate(store)? == adoption_id, "adoption changed");
+            quarantine.restore(backing, &names)?;
+            tracing::info!(target = %backing.path.display(), quarantine = %quarantine.name.to_string_lossy(), "interrupted external reap restored");
+        }
+        Ok(())
     }
 
     fn matching_backing(store: &Store, path: &Path, adoption_id: i64) -> Option<Backing> {
@@ -540,12 +671,7 @@ mod linux {
         state: &mut State,
     ) -> anyhow::Result<Option<usize>> {
         ensure!(backing.validate(store)? == adoption_id, "adoption changed");
-        ensure!(
-            !entries(&backing.pinned)?
-                .iter()
-                .any(|path| path.file_name().is_some_and(is_quarantine_name)),
-            "quarantine retained: recovery provenance and exclusion are unverified"
-        );
+        recover(config, store, backing, adoption_id)?;
         if crate::cli::target_in_use(&backing.path) {
             unit_prune::forget_verified_watch(&config.cache_dir, &backing.path);
             bail!("Cargo locks are held");
@@ -583,7 +709,7 @@ mod linux {
         ignored: &[RawFd],
     ) -> anyhow::Result<usize> {
         let paths = entries(&backing.pinned)?;
-        let quarantine = Quarantine::create(backing)?;
+        let quarantine = Quarantine::create(backing, adoption_id)?;
         let mut moved = Vec::new();
         let admission = (|| -> anyhow::Result<()> {
             for path in paths {

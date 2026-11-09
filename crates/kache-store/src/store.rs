@@ -84,6 +84,14 @@ fn fsync_published_blob(blob: &Path) -> std::io::Result<()> {
 fn set_blob_readonly_checked(blob: &Path) -> std::io::Result<()> {
     let meta = fs::metadata(blob)?;
     let mut perms = meta.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let source_mode = perms.mode();
+        let group_execute = (source_mode & 0o100) >> 3;
+        perms.set_mode((source_mode & 0o555) | 0o440 | group_execute);
+    }
+    #[cfg(not(unix))]
     perms.set_readonly(true);
     fs::set_permissions(blob, perms)
 }
@@ -410,6 +418,9 @@ fn materialize_blob(source: &Path, blob: &Path, allow_hardlink: bool) -> Result<
             let reflink_ok = should_try_store_reflink(force_store_hardlink())
                 && crate::link::try_reflink(source, tmp).is_ok();
             if reflink_ok {
+                // Reflinks clone bytes, not necessarily the source permissions.
+                #[cfg(unix)]
+                fs::set_permissions(tmp, fs::metadata(source)?.permissions())?;
                 ingest.set(StoreIngest::Reflink);
             } else if allow_store_hardlink(
                 allow_hardlink,
@@ -4761,6 +4772,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 && (emulate_cow_reflink_ingest(source, tmp)?
                     || crate::link::try_reflink(source, tmp).is_ok());
             let ingest = if reflink_ok {
+                // Reflinks clone bytes, not necessarily the source permissions.
+                #[cfg(unix)]
+                fs::set_permissions(tmp, fs::metadata(source)?.permissions())?;
                 StoreIngest::Reflink
             } else if allow_store_hardlink(
                 allow_hardlink,
@@ -7969,6 +7983,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 )?;
             } else {
                 // New blob — rename artifact into blob store
+                #[cfg(unix)]
+                set_blob_readonly_checked(&artifact_path)?;
+                #[cfg(not(unix))]
                 if let Ok(m) = fs::metadata(&artifact_path) {
                     let mut perms = m.permissions();
                     if !perms.readonly() {

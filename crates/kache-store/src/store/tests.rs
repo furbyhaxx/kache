@@ -798,16 +798,14 @@ fn put_records_the_executable_bit_from_the_compiler_output_not_the_staging_snaps
     }
 
     let meta = store.get("harness-entry").unwrap().unwrap();
-    // Proves the emulation actually dropped the bit, so the assertion below
-    // cannot pass because the snapshot happened to keep it.
     let blob_mode = fs::metadata(store.blob_path(&meta.files[0].hash))
         .unwrap()
         .permissions()
         .mode();
     assert_eq!(
-        blob_mode & 0o111,
-        0,
-        "emulated reflink ingest should have staged without the bit, got {blob_mode:o}"
+        blob_mode & 0o777,
+        0o555,
+        "published reflinks must recover the source mode, got {blob_mode:o}"
     );
     assert!(
         meta.files[0].executable,
@@ -10710,6 +10708,90 @@ fn test_put_blob_is_readonly() {
     let blob = store.blob_path(&meta.files[0].hash);
     let perms = fs::metadata(&blob).unwrap().permissions();
     assert!(perms.readonly(), "blob should be read-only");
+}
+
+#[cfg(unix)]
+#[test]
+fn published_blob_modes_keep_group_access_and_restore_modes() {
+    use crate::link::{LinkStrategy, link_to_target};
+    use std::os::unix::fs::PermissionsExt;
+
+    for emulate_reflink in [false, true] {
+        for (source_mode, blob_mode) in [
+            (0o600, 0o440),
+            (0o700, 0o550),
+            (0o644, 0o444),
+            (0o755, 0o555),
+            (0o601, 0o441),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(test_config(dir.path())).unwrap();
+            let output = dir.path().join("artifact");
+            let content = b"private compiler output";
+            fs::write(&output, content).unwrap();
+            fs::set_permissions(&output, fs::Permissions::from_mode(source_mode)).unwrap();
+            let _forced = emulate_reflink.then(ModeDroppingIngest::enable);
+            store
+                .put_with_compile_time_independent(
+                    "private",
+                    "c",
+                    &[],
+                    &[],
+                    "",
+                    "dev",
+                    &[(output.clone(), "artifact".into())],
+                    "",
+                    "",
+                    1,
+                )
+                .unwrap();
+            let meta = store.get("private").unwrap().unwrap();
+            let blob = store.blob_path(&meta.files[0].hash);
+            assert_eq!(
+                fs::metadata(&blob).unwrap().permissions().mode() & 0o7777,
+                blob_mode
+            );
+            assert_eq!(
+                fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+                source_mode
+            );
+
+            if source_mode & 0o100 != 0 {
+                let target = dir.path().join("restored-executable");
+                let strategy = if blob_mode == 0o550 {
+                    LinkStrategy::ExecutableHardlink
+                } else {
+                    LinkStrategy::Copy
+                };
+                link_to_target(&blob, &target, strategy).unwrap();
+                assert_eq!(
+                    fs::metadata(target).unwrap().permissions().mode() & 0o777,
+                    0o755
+                );
+            } else {
+                let target = dir.path().join("restored-data");
+                kache_fs::copy_writable(&blob, &target, false).unwrap();
+                assert_eq!(
+                    fs::metadata(target).unwrap().permissions().mode() & 0o777,
+                    0o644
+                );
+            }
+            assert_eq!(fs::read(&blob).unwrap(), content);
+            assert_eq!(
+                fs::metadata(&blob).unwrap().permissions().mode() & 0o7777,
+                blob_mode
+            );
+
+            for allow_hardlink in [false, true] {
+                let materialized = dir.path().join(format!("blob-{allow_hardlink}"));
+                materialize_blob(&output, &materialized, allow_hardlink).unwrap();
+                assert_eq!(
+                    fs::metadata(materialized).unwrap().permissions().mode() & 0o7777,
+                    blob_mode
+                );
+            }
+        }
+    }
 }
 
 #[test]

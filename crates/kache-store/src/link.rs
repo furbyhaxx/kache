@@ -4794,6 +4794,10 @@ Unified_mm_ettings-WrongChannel0.o: Unified_mm_ettings-WrongChannel0.mm \\
         assert!(executable_blob_is_shareable(Some(0o100555)));
         // Remote imports land at 0o444 and would not run from a link.
         assert!(!executable_blob_is_shareable(Some(0o444)));
+        assert!(!executable_blob_is_shareable(Some(0o440)));
+        assert!(!executable_blob_is_shareable(Some(0o400)));
+        assert!(!executable_blob_is_shareable(Some(0o550)));
+        assert!(!executable_blob_is_shareable(Some(0o500)));
         assert!(!executable_blob_is_shareable(Some(0o554)));
         assert!(!executable_blob_is_shareable(Some(0o455)));
         // A writable blob would let a writer in one tree reach the store.
@@ -4841,7 +4845,7 @@ Unified_mm_ettings-WrongChannel0.o: Unified_mm_ettings-WrongChannel0.mm \\
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        for blob_mode in [0o444, 0o755] {
+        for blob_mode in [0o400, 0o440, 0o444, 0o500, 0o550, 0o755] {
             let blob = dir.path().join(format!("blob-{blob_mode:o}"));
             let target = dir.path().join(format!("build_script_build-{blob_mode:o}"));
             fs::write(&blob, b"build script").unwrap();

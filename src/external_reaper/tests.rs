@@ -355,7 +355,7 @@ mod tests {
             return;
         }
         let mut f = Fixture::new(true);
-        fs::set_permissions(f.fingerprint(), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(f.fingerprint(), fs::Permissions::from_mode(0o000)).unwrap();
         assert_eq!(f.reap().unwrap(), None);
         std::thread::sleep(Duration::from_millis(1200));
         assert!(f.reap().unwrap().is_some());

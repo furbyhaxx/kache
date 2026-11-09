@@ -6752,6 +6752,9 @@ impl Daemon {
     /// store and then each `[cache.volumes]` shard. A shard's failure is
     /// logged and never fails the main store's sweep.
     fn sweep_under_size_pressure(&self) -> Result<()> {
+        if !self.config.automatic_maintenance_allowed() {
+            return Ok(());
+        }
         let main = self.sweep_main_under_size_pressure();
         crate::volume_gc::run_on_volume_shards(&self.config, |shard| {
             self.sweep_shard_under_size_pressure(shard)
@@ -6864,6 +6867,9 @@ impl Daemon {
     /// Each store's `gc.lock` is its own: a shard another GC holds is skipped,
     /// and a busy main store does not stop the shards from being swept.
     fn run_gc(&self, policy: GcPolicy, driver: GcDriver) -> Result<GcRunReport> {
+        if driver == GcDriver::Periodic && !self.config.automatic_maintenance_allowed() {
+            return Ok(GcRunReport::skipped(policy.mode()));
+        }
         let report = self.run_gc_store(&self.config, policy, driver)?;
         crate::volume_gc::run_on_volume_shards(&self.config, |shard| {
             self.run_gc_store(shard, policy, driver)
@@ -7195,8 +7201,41 @@ impl Daemon {
 
 // ── Server (thin I/O shell) ──────────────────────────────────────
 
+fn spawn_periodic_gc(daemon: &Arc<Daemon>) -> Option<tokio::task::JoinHandle<()>> {
+    if !daemon.config.automatic_maintenance_allowed() {
+        return None;
+    }
+    let gc_daemon = daemon.clone();
+    Some(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            tracing::info!("periodic GC sweep starting");
+            // Offload the blocking sweep so it never stalls an async worker —
+            // the accept loop and in-flight RemoteCheck stay responsive (#281).
+            let gc = gc_daemon.clone();
+            match tokio::task::spawn_blocking(move || {
+                gc.run_gc(
+                    GcPolicy::Automatic {
+                        max_age_hours: gc.config.gc_max_age_hours,
+                    },
+                    GcDriver::Periodic,
+                )
+            })
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::warn!("periodic GC failed: {e}"),
+                Err(e) => tracing::warn!("periodic GC task panicked: {e}"),
+            }
+        }
+    }))
+}
+
 fn maintenance_enabled(config: &Config) -> bool {
-    config.index_auto_compact || config.external_target_reap
+    config.automatic_maintenance_allowed()
+        && (config.index_auto_compact || config.external_target_reap)
 }
 
 fn spawn_periodic_maintenance(
@@ -7377,6 +7416,12 @@ async fn server_main(
     let daemon = Arc::new(Daemon::new_with_provenance(config.clone(), provenance));
 
     tracing::info!("daemon listening on {}", socket_path.display());
+    if !config.automatic_maintenance_allowed() {
+        tracing::info!(
+            maintenance_owner = ?config.maintenance_owner,
+            "automatic store maintenance deferred to configured owner"
+        );
+    }
 
     // Exclude cache dir from Time Machine / Spotlight (once, not per-crate).
     #[cfg(target_os = "macos")]
@@ -7466,8 +7511,6 @@ async fn server_main(
     let publish_done = crate::daemon_publish::spawn_publish_worker(daemon.clone(), publish_rx)
         .context("starting the publish worker")?;
 
-    // Periodic GC task: run immediately on startup, then every 6 hours
-    let gc_daemon = daemon.clone();
     // Session-summary sweep (#583 P0.5): finalize an active prefetch plan
     // once its build session has gone quiet. 60s granularity against a
     // 5-minute inactivity window is plenty; the summary lands in
@@ -7499,31 +7542,7 @@ async fn server_main(
         }
     });
 
-    let gc_handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            tracing::info!("periodic GC sweep starting");
-            // Offload the blocking sweep so it never stalls an async worker —
-            // the accept loop and in-flight RemoteCheck stay responsive (#281).
-            let gc = gc_daemon.clone();
-            match tokio::task::spawn_blocking(move || {
-                gc.run_gc(
-                    GcPolicy::Automatic {
-                        max_age_hours: gc.config.gc_max_age_hours,
-                    },
-                    GcDriver::Periodic,
-                )
-            })
-            .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => tracing::warn!("periodic GC failed: {e}"),
-                Err(e) => tracing::warn!("periodic GC task panicked: {e}"),
-            }
-        }
-    });
+    let gc_handle = spawn_periodic_gc(&daemon);
 
     let maintenance_handle = spawn_periodic_maintenance(config, &daemon);
 
@@ -7648,7 +7667,9 @@ async fn server_main(
     )
     .await;
 
-    gc_handle.abort();
+    if let Some(handle) = gc_handle {
+        handle.abort();
+    }
     if let Some(h) = maintenance_handle {
         h.abort();
     }

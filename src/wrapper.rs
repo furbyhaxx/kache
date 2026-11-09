@@ -445,6 +445,9 @@ fn auto_gc_backoff_holds(
 /// target directories, and that sweep left no backoff that still holds.
 /// `kache gc` does not ask.
 pub(crate) fn auto_gc_sweep_due(config: &Config, total: u64) -> bool {
+    if !config.auto_gc {
+        return false;
+    }
     auto_gc_due_at(
         read_auto_gc_backoff(&config.cache_dir),
         unix_now_secs(),
@@ -649,6 +652,9 @@ fn after_store_with(
     spawn_worker: impl FnOnce(&Config),
 ) {
     let _trace = crate::phase_trace::phase("auto_gc_check");
+    if !config.automatic_maintenance_allowed() {
+        return;
+    }
     let Some(error) = failure else {
         run_auto_gc_check(config, store, hint_daemon, spawn_worker);
         return;

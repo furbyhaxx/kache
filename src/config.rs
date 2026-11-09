@@ -4,6 +4,41 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+fn maintenance_owner_uid(owner: &str) -> Option<libc::uid_t> {
+    let owner = owner.trim();
+    if let Ok(uid) = owner.parse() {
+        return Some(uid);
+    }
+    let name = std::ffi::CString::new(owner).ok()?;
+    let mut buffer = vec![0u8; 1024];
+    loop {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        // SAFETY: all pointers are valid and writable for the supplied buffer length.
+        let status = unsafe {
+            libc::getpwnam_r(
+                name.as_ptr(),
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if status == libc::ERANGE {
+            let extra = buffer.len();
+            buffer.try_reserve_exact(extra).ok()?;
+            buffer.resize(buffer.len().checked_add(extra)?, 0);
+            continue;
+        }
+        if status != 0 || result.is_null() {
+            return None;
+        }
+        // SAFETY: successful getpwnam_r with a non-null result initialized entry.
+        return Some(unsafe { entry.assume_init() }.pw_uid);
+    }
+}
+
 pub const DEFAULT_DAEMON_IDLE_TIMEOUT_SECS: u64 = 0;
 
 /// Default in-flight heartbeat cadence (kunobi-ninja/kache#131).
@@ -500,8 +535,13 @@ pub struct Config {
     /// wrapper only pays one `stat()` per compile (plus one SQLite `SUM` at
     /// most once per check interval) and the actual eviction happens in the
     /// spawned process, serialized by `gc.lock`. Set via `KACHE_AUTO_GC=0`/
-    /// `=false` or `[cache] auto_gc = false` to disable.
+    /// `=false` or `[cache] auto_gc = false` to disable, including the daemon's
+    /// periodic size pass. Age retention and housekeeping remain scheduled.
     pub auto_gc: bool,
+    /// Unix user name or numeric uid allowed to perform automatic maintenance.
+    /// Unset permits every daemon; unresolved owners disable automatic maintenance.
+    /// Manual GC and cleanup remain available to every user.
+    pub maintenance_owner: Option<String>,
     /// Daemon-side index maintenance: when on (the default), the daemon
     /// VACUUMs `index.db` once free pages dominate the file, either while the
     /// machine is quiet or, for a small live index, after it has stayed over
@@ -930,6 +970,8 @@ pub(crate) struct CacheFileConfig {
     pub(crate) daemon_publish: Option<bool>,
     /// Opportunistic size-pressure GC toggle. See [`Config::auto_gc`].
     pub(crate) auto_gc: Option<bool>,
+    /// Automatic maintenance owner. See [`Config::maintenance_owner`].
+    pub(crate) maintenance_owner: Option<String>,
     /// Daemon index compaction toggle. See [`Config::index_auto_compact`].
     pub(crate) index_auto_compact: Option<bool>,
     /// See [`Config::auto_clean_orphaned_targets`].
@@ -1386,6 +1428,7 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_OUT_DIR_ALIAS",
     "KACHE_DEFERRED_DURABILITY",
     "KACHE_AUTO_GC",
+    "KACHE_MAINTENANCE_OWNER",
     "KACHE_INDEX_AUTO_COMPACT",
     "KACHE_AUTO_CLEAN_ORPHANED_TARGETS",
     "KACHE_AUTO_SHARE_TARGET_FILES",
@@ -1494,6 +1537,7 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     ("KACHE_DEFERRED_DURABILITY", "cache.deferred_durability"),
     ("KACHE_DAEMON_PUBLISH", "cache.daemon_publish"),
     ("KACHE_AUTO_GC", "cache.auto_gc"),
+    ("KACHE_MAINTENANCE_OWNER", "cache.maintenance_owner"),
     ("KACHE_INDEX_AUTO_COMPACT", "cache.index_auto_compact"),
     (
         "KACHE_AUTO_CLEAN_ORPHANED_TARGETS",
@@ -2235,6 +2279,18 @@ impl Config {
         let daemon_publish = Self::daemon_publish_enabled(&file_config);
         let project_rules = ProjectRules::from_file_config(&file_config);
         let auto_gc = Self::auto_gc_enabled(&file_config);
+        let maintenance_owner = env_or_ignored(
+            "KACHE_MAINTENANCE_OWNER",
+            Self::ignore_env_enabled(&file_config),
+        )
+        .ok()
+        .or_else(|| {
+            file_config
+                .as_ref()
+                .ok()
+                .and_then(|c| c.cache.as_ref())
+                .and_then(|c| c.maintenance_owner.clone())
+        });
         let index_auto_compact = Self::index_auto_compact_enabled(&file_config);
         let auto_clean_orphaned_targets = Self::auto_clean_orphaned_targets_enabled(&file_config);
         let auto_share_target_files = Self::auto_share_target_files_enabled(&file_config);
@@ -2345,6 +2401,7 @@ impl Config {
             daemon_publish,
             project_rules,
             auto_gc,
+            maintenance_owner,
             index_auto_compact,
             auto_clean_orphaned_targets: cleanup_valid && auto_clean_orphaned_targets,
             auto_share_target_files,
@@ -3011,6 +3068,23 @@ impl Config {
             .and_then(|c| c.cache.as_ref())
             .and_then(|c| c.auto_gc)
             .unwrap_or(true)
+    }
+
+    /// Whether this process may perform automatic maintenance of the shared store.
+    pub(crate) fn automatic_maintenance_allowed(&self) -> bool {
+        let Some(owner) = self.maintenance_owner.as_deref() else {
+            return true;
+        };
+        #[cfg(unix)]
+        {
+            // SAFETY: geteuid has no preconditions.
+            maintenance_owner_uid(owner) == Some(unsafe { libc::geteuid() })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = owner;
+            false
+        }
     }
 
     /// Daemon-side index compaction, on by default.

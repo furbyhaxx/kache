@@ -1337,6 +1337,7 @@ pub(super) fn test_config(dir: &Path) -> Config {
         daemon_publish: false,
         project_rules: crate::config::ProjectRules::default(),
         auto_gc: true,
+        maintenance_owner: None,
         index_auto_compact: true,
         auto_clean_orphaned_targets: false,
         auto_share_target_files: false,
@@ -2952,7 +2953,8 @@ fn test_handle_gc_evicts_entries() {
 #[test]
 fn automatic_gc_runs_store_housekeeping_and_records_it() {
     let dir = tempfile::tempdir().unwrap();
-    let config = test_config(dir.path());
+    let mut config = test_config(dir.path());
+    config.auto_gc = false;
 
     // Two stale key locks with no entry, one claimed just now.
     std::fs::create_dir_all(config.store_dir()).unwrap();
@@ -3400,6 +3402,75 @@ fn add_budgeted_shard(
     config.volume_stores.push(shard);
     let store = Store::open(&shard_config).unwrap();
     (shard_config, store)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn non_owner_skips_automatic_gc_housekeeping_and_maintenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(&dir.path().join("main"));
+    // SAFETY: geteuid has no preconditions.
+    config.maintenance_owner = Some(unsafe { libc::geteuid() }.wrapping_add(1).to_string());
+    assert!(!config.automatic_maintenance_allowed());
+    config.max_size = 1000;
+    let store = Store::open(&config).unwrap();
+    put_upload_evict_entry(&store, dir.path(), "over_budget", 1200, false);
+    let (_, shard) = add_budgeted_shard(&mut config, dir.path(), "shard", 1000);
+    put_upload_evict_entry(&shard, dir.path(), "shard_entry", 1200, false);
+    let lock = config
+        .store_dir()
+        .join(format!("{}.lock", blake3::hash(b"stale").to_hex()));
+    fs::write(&lock, b"1").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&lock)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+        .unwrap();
+    let daemon = Daemon::new(config.clone());
+    let policy = GcPolicy::Automatic { max_age_hours: 0 };
+
+    let report = daemon.run_gc(policy, GcDriver::Periodic).unwrap();
+    assert!(report.total.skipped);
+    assert!(store.contains("over_budget"));
+    assert!(shard.contains("shard_entry"));
+    assert!(
+        lock.exists(),
+        "non-owner must leave housekeeping to the owner"
+    );
+    assert!(spawn_periodic_maintenance(&config, &daemon).is_none());
+    let daemon = Arc::new(daemon);
+    assert!(spawn_periodic_gc(&daemon).is_none());
+
+    daemon.sweep_under_size_pressure().unwrap();
+    assert!(store.contains("over_budget"));
+    assert!(shard.contains("shard_entry"));
+
+    daemon.run_gc(policy, GcDriver::Requested).unwrap();
+    assert!(!store.contains("over_budget"));
+    assert!(!shard.contains("shard_entry"));
+    assert!(!lock.exists(), "manual GC still performs housekeeping");
+}
+
+#[test]
+fn periodic_gc_respects_auto_gc_disabled_but_requested_gc_still_evicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.auto_gc = false;
+    config.max_size = 1000;
+    let store = Store::open(&config).unwrap();
+    put_upload_evict_entry(&store, dir.path(), "over_budget", 1200, false);
+    let daemon = Daemon::new(config);
+    let policy = GcPolicy::Automatic { max_age_hours: 0 };
+
+    let report = daemon.run_gc(policy, GcDriver::Periodic).unwrap();
+    assert_eq!(report.total.entries_evicted, 0);
+    assert!(store.contains("over_budget"));
+    assert!(report.total.housekeeping.is_some());
+
+    let report = daemon.run_gc(policy, GcDriver::Requested).unwrap();
+    assert_eq!(report.total.entries_evicted, 1);
+    assert!(!store.contains("over_budget"));
 }
 
 /// kunobi-ninja/kache#974: shards used to grow without a budget, since

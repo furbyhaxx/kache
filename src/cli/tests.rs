@@ -1316,6 +1316,22 @@ fn only_a_printing_sweep_names_the_shard_first() {
     assert_eq!(shard_sweep_heading(GcMode::Background, shard), None);
 }
 
+#[cfg(unix)]
+#[test]
+fn auto_gc_worker_defers_to_maintenance_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, _, shard) = config_with_an_over_budget_shard(dir.path(), 1000);
+    // SAFETY: geteuid has no preconditions.
+    config.maintenance_owner = Some(unsafe { libc::geteuid() }.wrapping_add(1).to_string());
+    run_auto_gc_workers(&config, std::time::Duration::ZERO);
+    assert_eq!(shard.physical_size().unwrap(), 1200);
+
+    // SAFETY: geteuid has no preconditions.
+    config.maintenance_owner = Some(unsafe { libc::geteuid() }.to_string());
+    run_auto_gc_workers(&config, std::time::Duration::ZERO);
+    assert_eq!(shard.physical_size().unwrap(), 600);
+}
+
 /// The auto-GC worker a build spawns with no daemon sweeps shards too,
 /// each against its own trigger.
 #[test]
@@ -4020,6 +4036,7 @@ fn save_manifest_config(
         daemon_publish: false,
         project_rules: crate::config::ProjectRules::default(),
         auto_gc: true,
+        maintenance_owner: None,
         index_auto_compact: true,
         auto_clean_orphaned_targets: false,
         auto_share_target_files: false,

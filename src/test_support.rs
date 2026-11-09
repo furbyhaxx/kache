@@ -184,6 +184,7 @@ pub(crate) fn test_config(cache_dir: PathBuf) -> crate::config::Config {
         daemon_publish: true,
         project_rules: crate::config::ProjectRules::default(),
         auto_gc: true,
+        maintenance_owner: None,
         index_auto_compact: true,
         auto_clean_orphaned_targets: false,
         auto_share_target_files: false,

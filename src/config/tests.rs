@@ -4,6 +4,33 @@ use super::*;
 pub(crate) use crate::test_support::process_state_test_lock as config_path_lock;
 use std::ffi::OsString;
 
+#[cfg(unix)]
+#[test]
+fn maintenance_owner_accepts_names_and_uids_and_fails_closed() {
+    assert_eq!(maintenance_owner_uid("root"), Some(0));
+    assert_eq!(maintenance_owner_uid("0"), Some(0));
+    assert_eq!(maintenance_owner_uid(" 00123 "), Some(123));
+    assert_eq!(
+        maintenance_owner_uid("__kache_missing_maintenance_owner__"),
+        None
+    );
+    assert_eq!(maintenance_owner_uid(""), None);
+    assert_eq!(maintenance_owner_uid("root\0other"), None);
+    assert_eq!(maintenance_owner_uid("999999999999999999999"), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::test_support::test_config(dir.path().to_path_buf());
+    assert!(config.automatic_maintenance_allowed());
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    config.maintenance_owner = Some(uid.to_string());
+    assert!(config.automatic_maintenance_allowed());
+    config.maintenance_owner = Some(uid.wrapping_add(1).to_string());
+    assert!(!config.automatic_maintenance_allowed());
+    config.maintenance_owner = Some("__kache_missing_maintenance_owner__".into());
+    assert!(!config.automatic_maintenance_allowed());
+}
+
 /// kunobi-ninja/kache#319: executables are cached by default only where a
 /// restored binary keeps source-level debugging. Linux embeds DWARF; macOS
 /// gets a store-time `.dSYM` cached with the entry (shipped for #319);
@@ -2855,6 +2882,7 @@ fn test_file_config_roundtrip() {
             deferred_durability: None,
             daemon_publish: None,
             auto_gc: None,
+            maintenance_owner: None,
             index_auto_compact: None,
             auto_clean_orphaned_targets: None,
             auto_share_target_files: None,
@@ -3420,6 +3448,7 @@ fn test_config_store_dir() {
         daemon_publish: false,
         project_rules: ProjectRules::default(),
         auto_gc: true,
+        maintenance_owner: None,
         index_auto_compact: true,
         auto_clean_orphaned_targets: true,
         auto_share_target_files: true,
@@ -3508,6 +3537,7 @@ fn test_config_index_db_path() {
         daemon_publish: false,
         project_rules: ProjectRules::default(),
         auto_gc: true,
+        maintenance_owner: None,
         index_auto_compact: true,
         auto_clean_orphaned_targets: true,
         auto_share_target_files: true,
@@ -3592,6 +3622,7 @@ fn test_config_event_log_path() {
         daemon_publish: false,
         project_rules: ProjectRules::default(),
         auto_gc: true,
+        maintenance_owner: None,
         index_auto_compact: true,
         auto_clean_orphaned_targets: true,
         auto_share_target_files: true,
@@ -3695,6 +3726,7 @@ fn test_config_socket_path() {
         daemon_publish: false,
         project_rules: ProjectRules::default(),
         auto_gc: true,
+        maintenance_owner: None,
         index_auto_compact: true,
         auto_clean_orphaned_targets: true,
         auto_share_target_files: true,
@@ -4437,6 +4469,7 @@ fn test_save_and_load_file_config() {
             deferred_durability: None,
             daemon_publish: None,
             auto_gc: None,
+            maintenance_owner: None,
             index_auto_compact: None,
             auto_clean_orphaned_targets: None,
             auto_share_target_files: None,

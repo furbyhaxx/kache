@@ -103,6 +103,9 @@ pub(crate) fn unix_now_secs() -> u64 {
 /// their own failures; one failing does not stop the other. The dedup slice
 /// runs only when the earlier steps left the gap free.
 pub(crate) fn run(config: &Config, trigger: Trigger<'_>) {
+    if !config.automatic_maintenance_allowed() {
+        return;
+    }
     let heal = crate::blob_heal::run(config, trigger);
     let compact = crate::index_compact::run(config, trigger);
     let discovered = crate::worktree_discovery::run(config, trigger);
@@ -241,6 +244,29 @@ mod tests {
         run(&config, Trigger::Shutdown);
         assert!(store.blob_refcount_drift().unwrap().is_clean());
         assert!(std::fs::metadata(&index).unwrap().len() < 8 << 20);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_owner_skips_index_maintenance_even_at_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::test_config(dir.path().to_path_buf());
+        let store = crate::store::Store::open(&config).unwrap();
+        store
+            .file_hash_cache()
+            .db()
+            .execute_batch("INSERT INTO blobs (hash, size, refcount) VALUES ('unowned', 4096, 1);")
+            .unwrap();
+        // SAFETY: geteuid has no preconditions.
+        config.maintenance_owner = Some(unsafe { libc::geteuid() }.wrapping_add(1).to_string());
+        run(&config, Trigger::Periodic(&RequestClock::idle()));
+        run(&config, Trigger::Shutdown);
+        assert_eq!(store.blob_refcount_drift().unwrap().unowned, 1);
+
+        // SAFETY: geteuid has no preconditions.
+        config.maintenance_owner = Some(unsafe { libc::geteuid() }.to_string());
+        run(&config, Trigger::Shutdown);
+        assert!(store.blob_refcount_drift().unwrap().is_clean());
     }
 
     #[test]

@@ -2170,6 +2170,7 @@ mod tests {
                 deferred_durability: None,
                 daemon_publish: None,
                 auto_gc: None,
+                maintenance_owner: None,
                 index_auto_compact: None,
                 auto_clean_orphaned_targets: None,
                 auto_share_target_files: None,

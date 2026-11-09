@@ -971,6 +971,24 @@ fn disk_pressure_hints_even_below_cache_budget_and_the_detached_worker_recovers(
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn non_owner_does_not_request_automatic_gc() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path().to_path_buf());
+    config.max_size = 1;
+    // SAFETY: geteuid has no preconditions.
+    config.maintenance_owner = Some(unsafe { libc::geteuid() }.wrapping_add(1).to_string());
+    let store = Store::open(&config).unwrap();
+    put_test_entry(&store, dir.path(), "over-budget");
+    assert_eq!(follow_up(&config, &store, None, false), (0, 0));
+    assert_eq!(follow_up(&config, &store, None, true), (0, 0));
+
+    // SAFETY: geteuid has no preconditions.
+    config.maintenance_owner = Some(unsafe { libc::geteuid() }.to_string());
+    assert_eq!(follow_up(&config, &store, None, false), (1, 1));
+}
+
 #[test]
 fn auto_gc_wanted_respects_disable_and_slack() {
     let dir = tempfile::tempdir().unwrap();

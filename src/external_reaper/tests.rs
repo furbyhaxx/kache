@@ -297,6 +297,78 @@ mod tests {
     }
 
     #[test]
+    fn quarantine_guard_rechecks_moved_profiles_and_locks() {
+        if isolated("quarantine_guard_rechecks_moved_profiles_and_locks") {
+            return;
+        }
+        let f = Fixture::new(true);
+        let now = SystemTime::now();
+        let watch = |at| {
+            unit_prune::best_effort_watch(
+                &f.config.cache_dir,
+                &f.target,
+                at,
+                UNIX_EPOCH,
+                WINDOW,
+                b"quarantine-test",
+                LIMITS,
+            )
+        };
+        assert!(watch(now).is_none());
+        std::thread::sleep(Duration::from_millis(1200));
+        let guard = watch(SystemTime::now()).unwrap();
+        let quarantine = f.target.join(".kache-reap-0123456789abcdef");
+        fs::create_dir(&quarantine).unwrap();
+        fs::rename(f.target.join("debug"), quarantine.join("debug")).unwrap();
+        assert!(guard.locks_match_quarantined(&f.target, &quarantine));
+        assert!(!guard.locks_match(&f.target));
+        let lock = quarantine.join("debug/.cargo-lock");
+        let saved = quarantine.join("saved-lock");
+        fs::rename(&lock, &saved).unwrap();
+        fs::write(&lock, "replacement").unwrap();
+        assert!(!guard.locks_match_quarantined(&f.target, &quarantine));
+        fs::remove_file(&lock).unwrap();
+        fs::rename(&saved, &lock).unwrap();
+        assert!(guard.locks_match_quarantined(&f.target, &quarantine));
+        let moved = f.target.with_file_name("moved");
+        fs::rename(&f.target, &moved).unwrap();
+        fs::create_dir(&f.target).unwrap();
+        assert!(
+            !guard.locks_match_quarantined(&f.target, &moved.join(quarantine.file_name().unwrap()))
+        );
+    }
+
+    #[test]
+    fn quarantine_is_excluded_from_cargo_observations() {
+        if isolated("quarantine_is_excluded_from_cargo_observations") {
+            return;
+        }
+        let f = Fixture::new(true);
+        let quarantine = f.target.join(".kache-reap-0123456789abcdef");
+        fs::create_dir(&quarantine).unwrap();
+        fs::rename(f.target.join("debug"), quarantine.join("debug")).unwrap();
+        let lock = File::open(quarantine.join("debug/.cargo-lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(!crate::cli::target_in_use(&f.target));
+        assert!(unit_prune::profiles(&f.target).is_empty());
+        let now = SystemTime::now();
+        let watch = |at| {
+            unit_prune::best_effort_watch(
+                &f.config.cache_dir,
+                &f.target,
+                at,
+                UNIX_EPOCH,
+                WINDOW,
+                b"quarantine-test",
+                LIMITS,
+            )
+        };
+        assert!(watch(now).is_none());
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(watch(SystemTime::now()).is_some());
+    }
+
+    #[test]
     fn idle_contents_are_removed_but_backing_and_workspace_links_survive() {
         if isolated("idle_contents_are_removed_but_backing_and_workspace_links_survive") {
             return;

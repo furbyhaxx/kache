@@ -6043,7 +6043,10 @@ fn cargo_lock_files(dir: &std::path::Path, depth: usize) -> Vec<std::path::PathB
         };
         if file_type.is_file() && entry.file_name() == ".cargo-lock" {
             locks.push(entry.path());
-        } else if file_type.is_dir() && depth > 0 {
+        } else if file_type.is_dir()
+            && depth > 0
+            && !crate::external_reaper::is_quarantine_name(&entry.file_name())
+        {
             locks.extend(cargo_lock_files(&entry.path(), depth - 1));
         }
     }

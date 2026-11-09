@@ -8,6 +8,14 @@
 
 use crate::{config::Config, maintenance::Trigger};
 
+pub(crate) fn is_quarantine_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(".kache-reap-"))
+        .is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
 pub(crate) fn run(config: &Config, trigger: Trigger<'_>) -> bool {
     #[cfg(target_os = "linux")]
     {

@@ -239,6 +239,12 @@ pub(crate) fn units(profile: &Path) -> Vec<Unit> {
 pub(crate) fn profiles(target_dir: &Path) -> Vec<PathBuf> {
     let mut profiles = Vec::new();
     for dir in subdirectories(target_dir) {
+        if dir
+            .file_name()
+            .is_some_and(crate::external_reaper::is_quarantine_name)
+        {
+            continue;
+        }
         if !units(&dir).is_empty() {
             profiles.push(dir);
             continue;
@@ -360,6 +366,19 @@ impl VerifiedIdle {
             .collect()
     }
 
+    /// Recheck held locks after profile entries move into a quarantine.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn locks_match_quarantined(&self, root: &Path, quarantine: &Path) -> bool {
+        verified_locks_match(
+            root,
+            quarantine,
+            &self.target,
+            &self.profiles,
+            self.practical,
+            || true,
+        )
+    }
+
     pub(crate) fn since(&self) -> SystemTime {
         self.since
     }
@@ -371,7 +390,14 @@ impl VerifiedIdle {
     pub(crate) fn locks_match(&self, root: &Path) -> bool {
         #[cfg(target_os = "linux")]
         {
-            verified_locks_match(root, &self.target, &self.profiles, self.practical, || true)
+            verified_locks_match(
+                root,
+                root,
+                &self.target,
+                &self.profiles,
+                self.practical,
+                || true,
+            )
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -425,6 +451,7 @@ fn verified_target(target: &Path) -> Option<VerifiedTarget> {
 #[cfg(target_os = "linux")]
 fn verified_locks_match(
     root: &Path,
+    profiles_root: &Path,
     target: &VerifiedTarget,
     profiles: &[VerifiedHeld],
     allow_empty: bool,
@@ -432,9 +459,10 @@ fn verified_locks_match(
 ) -> bool {
     use std::os::unix::fs::MetadataExt;
 
-    if root
-        .components()
-        .any(|component| component == std::path::Component::ParentDir)
+    if [root, profiles_root].into_iter().any(|path| {
+        path.components()
+            .any(|component| component == std::path::Component::ParentDir)
+    }) || !std::fs::symlink_metadata(profiles_root).is_ok_and(|metadata| metadata.is_dir())
     {
         return false;
     }
@@ -456,7 +484,7 @@ fn verified_locks_match(
     }
     profiles.iter().all(|held| {
         let relative = &held.relative;
-        let mut profile = root.clone();
+        let mut profile = profiles_root.to_path_buf();
         if relative.as_os_str().is_empty() || held.locks.0.len() != LOCKS.len() {
             return false;
         }
@@ -1063,6 +1091,12 @@ fn verified_profiles_with(
     let mut profiles = Vec::new();
     for dir in verified_entries(target, budget)? {
         budget.check()?;
+        if dir
+            .file_name()
+            .is_some_and(crate::external_reaper::is_quarantine_name)
+        {
+            continue;
+        }
         let metadata = std::fs::symlink_metadata(&dir).ok()?;
         if metadata.is_symlink() && !practical {
             return None;
@@ -1246,9 +1280,14 @@ impl VerifiedEvidence<'_> {
             || verified_profiles_with(self.root, budget, self.practical)? != self.profiles
             || verified_fingerprints_with(self.profiles, self.mount_id, budget, self.practical)?.1
                 != self.record.fingerprints
-            || !verified_locks_match(self.root, self.target, self.locks, self.practical, || {
-                budget.step().is_some()
-            })
+            || !verified_locks_match(
+                self.root,
+                self.root,
+                self.target,
+                self.locks,
+                self.practical,
+                || budget.step().is_some(),
+            )
             || verified_identity(self.root, self.target)? != self.record.target
             || verified_mount(self.root, budget)? != (self.mount_id, self.record.mount.clone())
             || (ops.boot)().as_ref() != Some(&self.record.boot)
@@ -1330,7 +1369,7 @@ fn verified_watch_with_policy(
             locks: hold_with(&profile.path, true)?,
         });
     }
-    if !verified_locks_match(target_dir, &target, &locks, practical, || {
+    if !verified_locks_match(target_dir, target_dir, &target, &locks, practical, || {
         budget.step().is_some()
     }) || verified_profiles_with(target_dir, &mut budget, practical)? != profiles
     {

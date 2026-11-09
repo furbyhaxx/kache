@@ -3406,7 +3406,7 @@ fn add_budgeted_shard(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn non_owner_skips_automatic_gc_housekeeping_and_maintenance() {
+async fn non_owner_skips_automatic_gc_housekeeping_and_shared_maintenance() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = test_config(&dir.path().join("main"));
     // SAFETY: geteuid has no preconditions.
@@ -3439,6 +3439,11 @@ async fn non_owner_skips_automatic_gc_housekeeping_and_maintenance() {
         "non-owner must leave housekeeping to the owner"
     );
     assert!(spawn_periodic_maintenance(&config, &daemon).is_none());
+    config.external_target_reap = true;
+    assert!(maintenance_enabled(&config));
+    let maintenance = spawn_periodic_maintenance(&config, &daemon).unwrap();
+    maintenance.abort();
+    let _ = maintenance.await;
     let daemon = Arc::new(daemon);
     assert!(spawn_periodic_gc(&daemon).is_none());
 

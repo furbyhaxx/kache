@@ -7234,8 +7234,8 @@ fn spawn_periodic_gc(daemon: &Arc<Daemon>) -> Option<tokio::task::JoinHandle<()>
 }
 
 fn maintenance_enabled(config: &Config) -> bool {
-    config.automatic_maintenance_allowed()
-        && (config.index_auto_compact || config.external_target_reap)
+    (config.automatic_maintenance_allowed() && config.index_auto_compact)
+        || config.external_target_reap
 }
 
 fn spawn_periodic_maintenance(

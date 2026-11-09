@@ -1054,6 +1054,23 @@ mod tests {
     }
 
     #[test]
+    fn non_owner_maintenance_observes_its_adopted_target() {
+        if isolated("non_owner_maintenance_observes_its_adopted_target") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        if !unit_prune::verified_shows_reads(&f.target).unwrap() {
+            return;
+        }
+        // SAFETY: geteuid has no preconditions.
+        f.config.maintenance_owner = Some(unsafe { libc::geteuid() }.wrapping_add(1).to_string());
+        crate::maintenance::run(&f.config, Trigger::Shutdown);
+        let records = f.config.cache_dir.join("unit-watch-verified");
+        assert_eq!(entries(&records).unwrap().len(), 1);
+        assert!(f.fingerprint().exists());
+    }
+
+    #[test]
     fn disabled_or_invalid_configuration_keeps_contents() {
         let mut f = Fixture::new(true);
         f.config.external_target_reap = false;

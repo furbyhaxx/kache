@@ -103,15 +103,22 @@ pub(crate) fn unix_now_secs() -> u64 {
 /// their own failures; one failing does not stop the other. The dedup slice
 /// runs only when the earlier steps left the gap free.
 pub(crate) fn run(config: &Config, trigger: Trigger<'_>) {
-    if !config.automatic_maintenance_allowed() {
-        return;
-    }
-    let heal = crate::blob_heal::run(config, trigger);
-    let compact = crate::index_compact::run(config, trigger);
-    let discovered = crate::worktree_discovery::run(config, trigger);
-    let cleaned = crate::target_cleanup::run(config, trigger);
-    let cleaned = crate::external_reaper::run(config, trigger) || cleaned;
-    if gap_still_free(heal.as_ref(), compact.as_ref(), discovered, cleaned) {
+    let shared = config.automatic_maintenance_allowed().then(|| {
+        let heal = crate::blob_heal::run(config, trigger);
+        let compact = crate::index_compact::run(config, trigger);
+        let discovered = crate::worktree_discovery::run(config, trigger);
+        let cleaned = crate::target_cleanup::run(config, trigger);
+        (heal, compact, discovered, cleaned)
+    });
+    let reaped = crate::external_reaper::run(config, trigger);
+    if let Some((heal, compact, discovered, cleaned)) = shared
+        && gap_still_free(
+            heal.as_ref(),
+            compact.as_ref(),
+            discovered,
+            cleaned || reaped,
+        )
+    {
         crate::target_dedup::idle_slice(config, trigger);
     }
 }
@@ -255,13 +262,34 @@ mod tests {
         store
             .file_hash_cache()
             .db()
-            .execute_batch("INSERT INTO blobs (hash, size, refcount) VALUES ('unowned', 4096, 1);")
+            .execute_batch(
+                "INSERT INTO blobs (hash, size, refcount) VALUES ('unowned', 4096, 1);
+                 CREATE TABLE legacy(payload BLOB);
+                 INSERT INTO legacy VALUES (zeroblob(83886080));
+                 DROP TABLE legacy;",
+            )
             .unwrap();
+        config.external_target_reap = true;
+        config.target_cleanup_config_valid = true;
         // SAFETY: geteuid has no preconditions.
         config.maintenance_owner = Some(unsafe { libc::geteuid() }.wrapping_add(1).to_string());
-        run(&config, Trigger::Periodic(&RequestClock::idle()));
-        run(&config, Trigger::Shutdown);
-        assert_eq!(store.blob_refcount_drift().unwrap().unowned, 1);
+        for trigger in [Trigger::Periodic(&RequestClock::idle()), Trigger::Shutdown] {
+            config.external_target_reap_interval_minutes = 0;
+            run(&config, trigger);
+            config.external_target_reap_interval_minutes = 60;
+            #[cfg(target_os = "linux")]
+            assert!(
+                !crate::external_reaper::run(&config, trigger),
+                "the maintenance pass must already have consumed the reaper interval"
+            );
+            assert_eq!(store.blob_refcount_drift().unwrap().unowned, 1);
+            assert!(
+                std::fs::metadata(config.cache_dir.join("index.db"))
+                    .unwrap()
+                    .len()
+                    >= 80 << 20
+            );
+        }
 
         // SAFETY: geteuid has no preconditions.
         config.maintenance_owner = Some(unsafe { libc::geteuid() }.to_string());

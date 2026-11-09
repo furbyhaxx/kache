@@ -1,6 +1,7 @@
 # External target reaper
 
 - `mod.rs` implements Linux best-effort cleanup of explicitly adopted backings; `../maintenance.rs` schedules passes and `../unit_prune.rs` observes Cargo inactivity.
+- Run in every user's daemon regardless of `cache.maintenance_owner`: adoptions come from the private `cache.runtime_dir` inventory and backings must be owned by the effective user. Keep shared-store maintenance owner-only.
 - Preserve the backing directory inode and workspace target symlinks. Move children with fd-relative, no-replacement renames into a same-filesystem mode-0700 quarantine before admitting deletion.
 - Recheck adoption, quarantined Cargo lock identities and readable procfs consumers after renaming. Ignore only owned descriptors; real consumers inside quarantines still block deletion. Roll back without overwriting recreated names; retain conflicts.
 - Keep quarantine names excluded from `../unit_prune.rs` observations and `../cli.rs` ordinary Cargo lock searches. Recovery inspects their locks explicitly.

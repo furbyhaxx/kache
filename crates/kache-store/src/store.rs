@@ -1265,6 +1265,8 @@ pub struct OrphanSweepStats {
     pub removed: usize,
     /// Bytes reclaimed by the sweep.
     pub bytes_reclaimed: u64,
+    /// Files left in place because unlinking failed.
+    pub skipped: usize,
 }
 
 /// Difference between the derived SQLite blob index and committed entry
@@ -2832,6 +2834,49 @@ fn acquire_index_recovery_lock(db_path: &Path) -> Option<fs::File> {
     Some(file)
 }
 
+#[cfg(unix)]
+fn set_shared_index_permissions(db_path: &Path) -> std::result::Result<(), SqlError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let update = || -> std::io::Result<()> {
+        let parent = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let directory_mode = fs::metadata(parent)?.permissions().mode();
+        if directory_mode & 0o070 != 0o070 {
+            return Ok(());
+        }
+        let mode = 0o660 & directory_mode;
+        for path in [
+            db_path.to_path_buf(),
+            index_sidecar_path(db_path, "-wal"),
+            index_sidecar_path(db_path, "-shm"),
+        ] {
+            let meta = match fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            if meta.uid() != unsafe { libc::geteuid() } {
+                continue;
+            }
+            let mut perms = meta.permissions();
+            if perms.mode() & 0o777 != mode {
+                perms.set_mode(mode);
+                fs::set_permissions(path, perms)?;
+            }
+        }
+        Ok(())
+    };
+    update().map_err(|err| {
+        SqlError::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+            Some(format!("setting shared index permissions: {err}")),
+        )
+    })
+}
+
 /// Open the index DB, retrying only *transient* open failures. Returns the raw
 /// [`SqlError`] so [`open_index_db`] can distinguish corruption (which it
 /// self-heals) from a genuine failure.
@@ -2840,7 +2885,11 @@ fn try_open_index_db(db_path: &Path) -> std::result::Result<Connection, SqlError
 
     for attempt in 1..=STORE_OPEN_MAX_ATTEMPTS {
         match Connection::open(db_path).and_then(|db| {
+            #[cfg(unix)]
+            set_shared_index_permissions(db_path)?;
             initialize_db(&db)?;
+            #[cfg(unix)]
+            set_shared_index_permissions(db_path)?;
             Ok(db)
         }) {
             Ok(db) => return Ok(db),
@@ -4996,9 +5045,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
             stats.scanned += 1;
             let size = meta.len();
-            // Staging temps may be hardlinked (and therefore read-only); clear
-            // that before unlinking. Counted only when the file is really gone,
-            // so Windows sharing violations don't over-claim reclaimed bytes.
+            // Unix unlink needs directory access, not ownership or a writable inode.
+            #[cfg(unix)]
+            let removed = fs::remove_file(entry.path()).is_ok();
+            #[cfg(not(unix))]
             let removed = (|| -> std::io::Result<()> {
                 let mut perms = meta.permissions();
                 perms.set_readonly(false);
@@ -5009,6 +5059,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             if removed {
                 stats.removed += 1;
                 stats.bytes_reclaimed += size;
+            } else {
+                stats.skipped += 1;
             }
         }
         stats

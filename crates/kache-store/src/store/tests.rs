@@ -1332,6 +1332,30 @@ fn sweep_stale_staging_respects_min_age() {
     assert!(!fresh.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn sweep_stale_staging_unlinks_without_changing_readonly_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    fs::create_dir_all(store.staging_dir()).unwrap();
+    let stale = store.staging_dir().join("readonly.tmp");
+    fs::write(&stale, b"abandoned").unwrap();
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o440)).unwrap();
+    let handle = fs::File::open(&stale).unwrap();
+
+    let stats = store.sweep_stale_staging(Duration::ZERO);
+    assert_eq!(stats.removed, 1);
+    assert_eq!(stats.bytes_reclaimed, 9);
+    assert_eq!(stats.skipped, 0);
+    assert!(!stale.exists());
+    assert_eq!(
+        handle.metadata().unwrap().permissions().mode() & 0o777,
+        0o440
+    );
+}
+
 /// Discarding a hardlinked staging temp has to hand the source back
 /// writable. The temp shares the build output's inode, so the read-only
 /// guard the store applies lands on the build's own file too — leaving
@@ -3221,6 +3245,60 @@ fn store_open_rebuilds_automatically_after_quarantining_a_corrupt_index() {
         "the entry must be recovered by Store::open, not lost to an empty index"
     );
     assert_eq!(store.entry_count().unwrap(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn index_modes_respect_shared_directory_under_restrictive_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const MARKER: &str = "KACHE_STORE_TEST_INDEX_UMASK";
+    if std::env::var_os(MARKER).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::index_modes_respect_shared_directory_under_restrictive_umask",
+                "--nocapture",
+            ])
+            .env(MARKER, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+
+    // Isolated child: changing the umask cannot race other tests.
+    unsafe { libc::umask(0o077) };
+    for (directory_mode, expected) in [(0o2770, 0o660), (0o700, 0o600)] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(directory_mode)).unwrap();
+        let path = dir.path().join("index.db");
+        for corrupt in [false, true] {
+            if corrupt {
+                fs::write(&path, b"not a sqlite database").unwrap();
+            }
+            let db = open_index_db(&path).unwrap();
+            for file in [
+                path.clone(),
+                index_sidecar_path(&path, "-wal"),
+                index_sidecar_path(&path, "-shm"),
+            ] {
+                assert_eq!(
+                    fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                    expected,
+                    "{} (directory {directory_mode:o}, corrupt {corrupt})",
+                    file.display()
+                );
+            }
+            drop(db);
+        }
+    }
 }
 
 #[test]

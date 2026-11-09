@@ -8,6 +8,85 @@ mod tests {
 
     const WINDOW: Duration = Duration::from_secs(1);
 
+    type AdmissionHook = Box<dyn FnOnce(&Path)>;
+    thread_local! {
+        static WHILE_ADMITTING: std::cell::Cell<Option<AdmissionHook>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn while_admitting(path: &Path) {
+        if let Some(run) = WHILE_ADMITTING.take() {
+            run(path);
+        }
+    }
+
+    #[test]
+    fn late_consumer_rolls_quarantine_back_without_resetting_idle() {
+        if isolated("late_consumer_rolls_quarantine_back_without_resetting_idle") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        fs::write(f.target.join("debug/payload"), "keep intact").unwrap();
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let consumer = held.clone();
+        let original = f.target.join("debug");
+        WHILE_ADMITTING.set(Some(Box::new(move |quarantine| {
+            assert!(
+                !original.exists(),
+                "entries must leave their original names before admission"
+            );
+            *consumer.borrow_mut() = Some(File::open(quarantine.join("debug/payload")).unwrap());
+        })));
+        assert!(f.reap().unwrap_err().to_string().contains("consumer"));
+        assert_eq!(
+            fs::read_to_string(f.target.join("debug/payload")).unwrap(),
+            "keep intact"
+        );
+        assert_eq!(fs::read_to_string(f.fingerprint()).unwrap(), "fingerprint");
+        assert_eq!(entries(&f.target).unwrap().len(), 1);
+        drop(held.borrow_mut().take());
+        assert!(f.reap().unwrap().is_some());
+        assert!(entries(&f.target).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rollback_never_overwrites_recreated_names() {
+        if isolated("rollback_never_overwrites_recreated_names") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        fs::write(f.target.join("debug/payload"), "original").unwrap();
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        let target = f.target.clone();
+        WHILE_ADMITTING.set(Some(Box::new(move |_| {
+            fs::create_dir(target.join("debug")).unwrap();
+            fs::write(target.join("debug/payload"), "new").unwrap();
+        })));
+        let error = format!("{:#}", f.reap().unwrap_err());
+        assert!(error.contains("rollback incomplete"), "{error}");
+        assert_eq!(
+            fs::read_to_string(f.target.join("debug/payload")).unwrap(),
+            "new"
+        );
+        let quarantine = entries(&f.target)
+            .unwrap()
+            .into_iter()
+            .find(|path| path.file_name().is_some_and(is_quarantine_name))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(quarantine.join("debug/payload")).unwrap(),
+            "original"
+        );
+        assert!(
+            f.reap()
+                .unwrap_err()
+                .to_string()
+                .contains("quarantine retained")
+        );
+    }
+
     fn isolated(name: &str) -> bool {
         if std::env::var_os("KACHE_REAPER_TEST_NAMESPACE").is_some() {
             return false;
@@ -391,6 +470,15 @@ mod tests {
         assert_eq!(f.reap().unwrap(), None);
         assert!(f.fingerprint().exists());
         std::thread::sleep(Duration::from_millis(1200));
+        let original = f.target.join("debug");
+        WHILE_ADMITTING.set(Some(Box::new(move |quarantine| {
+            assert!(
+                !original.exists(),
+                "deletion must operate on renamed entries"
+            );
+            assert!(quarantine.join("debug").is_dir());
+            assert_eq!(fs::metadata(quarantine).unwrap().mode() & 0o7777, 0o700);
+        })));
         assert!(f.reap().unwrap().unwrap() > 0);
         assert!(entries(&f.target).unwrap().is_empty());
         assert_eq!(

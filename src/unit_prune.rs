@@ -379,6 +379,50 @@ impl VerifiedIdle {
         )
     }
 
+    /// Preserve a best-effort idle record after an intact quarantine rollback.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn preserve_idle_after_restore(
+        &self,
+        cache_dir: &Path,
+        root: &Path,
+        limits: VerifiedWatchBudget,
+    ) -> Option<()> {
+        if !self.practical || !self.locks_match(root) {
+            return None;
+        }
+        let mut budget = VerifiedBudget::new(limits);
+        let path = verified_record(cache_dir, root);
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .ok()?;
+        let mut record = verified_read_record(file, &mut budget)??;
+        let identity = verified_identity(root, &self.target)?;
+        let (mount, mount_text) = verified_mount(root, &mut budget)?;
+        let profiles = verified_profiles_with(root, &mut budget, true)?;
+        if record.since != self.since
+            || record.boot != linux_boot_id()?
+            || record.target.dev != identity.dev
+            || record.target.ino != identity.ino
+            || record.target.canonical != identity.canonical
+            || record.mount != mount_text
+            || profiles.len() != self.profiles.len()
+            || profiles.iter().zip(&self.profiles).any(|(profile, held)| {
+                profile.path.strip_prefix(root).ok() != Some(held.relative.as_path())
+                    || profile.dev != held.dev
+                    || profile.ino != held.ino
+            })
+            || verified_fingerprints_with(&profiles, mount, &mut budget, true)?.1
+                != record.fingerprints
+        {
+            return None;
+        }
+        record.target = identity;
+        write_verified(&path, &record).ok()
+    }
+
     pub(crate) fn since(&self) -> SystemTime {
         self.since
     }

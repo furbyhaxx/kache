@@ -38,13 +38,14 @@ mod linux {
     use anyhow::{Context, bail, ensure};
     use std::{
         collections::{HashMap, HashSet},
+        ffi::{CString, OsStr, OsString},
         fs::{self, File},
         io::Read,
         os::{
-            fd::{AsRawFd, RawFd},
+            fd::{AsRawFd, FromRawFd, RawFd},
             unix::{
                 ffi::OsStringExt,
-                fs::{MetadataExt, OpenOptionsExt},
+                fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
             },
         },
         path::{Path, PathBuf},
@@ -392,6 +393,105 @@ mod linux {
         fs::read_dir(path)?.map(|entry| Ok(entry?.path())).collect()
     }
 
+    fn rename_entry(from: &File, to: &File, name: &OsStr) -> anyhow::Result<()> {
+        let name = CString::new(name.as_encoded_bytes())?;
+        // SAFETY: both descriptors are live directories and the name is NUL-terminated.
+        let result = unsafe {
+            libc::renameat2(
+                from.as_raw_fd(),
+                name.as_ptr(),
+                to.as_raw_fd(),
+                name.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("rename entry without replacement");
+        }
+        Ok(())
+    }
+
+    struct Quarantine {
+        file: File,
+        name: OsString,
+        pinned: PathBuf,
+    }
+
+    impl Quarantine {
+        fn create(backing: &Backing) -> anyhow::Result<Self> {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+            let name = OsString::from(format!(".kache-reap-{:x}", now.as_nanos()));
+            let c_name = CString::new(name.as_encoded_bytes())?;
+            // SAFETY: the pinned parent is live and the child name is NUL-terminated.
+            ensure!(
+                unsafe { libc::mkdirat(backing.file.as_raw_fd(), c_name.as_ptr(), 0o700) } == 0,
+                "create quarantine: {}",
+                std::io::Error::last_os_error()
+            );
+            // SAFETY: openat receives a live parent and a NUL-terminated child name.
+            let fd = unsafe {
+                libc::openat(
+                    backing.file.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            ensure!(
+                fd >= 0,
+                "open quarantine: {}",
+                std::io::Error::last_os_error()
+            );
+            // SAFETY: openat returned an owned descriptor.
+            let file = unsafe { File::from_raw_fd(fd) };
+            file.set_permissions(fs::Permissions::from_mode(0o700))?;
+            let pinned = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+            backing.file.sync_all()?;
+            Ok(Self { file, name, pinned })
+        }
+
+        fn validate(&self, backing: &Backing) -> anyhow::Result<()> {
+            ensure!(
+                fs::read_link(&self.pinned)? == backing.path.join(&self.name),
+                "pinned quarantine moved"
+            );
+            let path = fs::symlink_metadata(backing.pinned.join(&self.name))?;
+            let pinned = self.file.metadata()?;
+            ensure!(
+                path.is_dir() && path.dev() == pinned.dev() && path.ino() == pinned.ino(),
+                "quarantine identity changed"
+            );
+            ensure!(
+                kache_fs::unique_mount_id(&self.file)? == backing.mount,
+                "quarantine mount changed"
+            );
+            Ok(())
+        }
+
+        fn restore(&self, backing: &Backing, moved: &[OsString]) -> anyhow::Result<()> {
+            let mut failures = Vec::new();
+            for name in moved {
+                if let Err(error) = self
+                    .validate(backing)
+                    .and_then(|()| rename_entry(&self.file, &backing.file, name))
+                {
+                    failures.push(format!("{}: {error:#}", name.to_string_lossy()));
+                }
+            }
+            self.file.sync_all()?;
+            backing.file.sync_all()?;
+            ensure!(
+                failures.is_empty(),
+                "quarantine retained; rollback incomplete: {}",
+                failures.join("; ")
+            );
+            self.validate(backing)?;
+            fs::remove_dir(backing.pinned.join(&self.name))?;
+            backing.file.sync_all()?;
+            Ok(())
+        }
+    }
+
     fn matching_backing(store: &Store, path: &Path, adoption_id: i64) -> Option<Backing> {
         let backing = Backing::open(path).ok()?;
         let verified = store.verify_adoption(&backing.file).ok()??;
@@ -440,6 +540,12 @@ mod linux {
         state: &mut State,
     ) -> anyhow::Result<Option<usize>> {
         ensure!(backing.validate(store)? == adoption_id, "adoption changed");
+        ensure!(
+            !entries(&backing.pinned)?
+                .iter()
+                .any(|path| path.file_name().is_some_and(is_quarantine_name)),
+            "quarantine retained: recovery provenance and exclusion are unverified"
+        );
         if crate::cli::target_in_use(&backing.path) {
             unit_prune::forget_verified_watch(&config.cache_dir, &backing.path);
             bail!("Cargo locks are held");
@@ -465,29 +571,66 @@ mod linux {
         let mut ignored = guard.descriptors();
         ignored.push(backing.file.as_raw_fd());
         consumers_clear(&backing.path, &ignored)?;
-        clear(store, backing, adoption_id, &guard, &ignored).map(Some)
+        clear(config, store, backing, adoption_id, &guard, &ignored).map(Some)
     }
 
     fn clear(
+        config: &Config,
         store: &Store,
         backing: &Backing,
         adoption_id: i64,
-        _guard: &VerifiedIdle,
+        guard: &VerifiedIdle,
         ignored: &[RawFd],
     ) -> anyhow::Result<usize> {
-        let mut removed = 0;
-        for path in entries(&backing.pinned)? {
-            ensure!(backing.validate(store)? == adoption_id, "adoption changed");
-            consumers_clear(&backing.path, ignored)?;
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.is_dir() {
-                fs::remove_dir_all(&path)?;
-            } else {
-                fs::remove_file(&path)?;
+        let paths = entries(&backing.pinned)?;
+        let quarantine = Quarantine::create(backing)?;
+        let mut moved = Vec::new();
+        let admission = (|| -> anyhow::Result<()> {
+            for path in paths {
+                ensure!(backing.validate(store)? == adoption_id, "adoption changed");
+                quarantine.validate(backing)?;
+                let name = path.file_name().context("missing entry name")?;
+                rename_entry(&backing.file, &quarantine.file, name)?;
+                moved.push(name.to_os_string());
             }
-            removed += 1;
+            quarantine.file.sync_all()?;
+            backing.file.sync_all()?;
+            #[cfg(test)]
+            tests::while_admitting(&quarantine.pinned);
+            ensure!(backing.validate(store)? == adoption_id, "adoption changed");
+            quarantine.validate(backing)?;
+            ensure!(
+                guard
+                    .locks_match_quarantined(&backing.path, &backing.pinned.join(&quarantine.name)),
+                "Cargo locks changed"
+            );
+            ensure!(
+                entries(&backing.pinned)?
+                    .iter()
+                    .all(|path| path.file_name() == Some(quarantine.name.as_os_str())),
+                "backing entries appeared during admission"
+            );
+            let mut ignored = ignored.to_vec();
+            ignored.push(quarantine.file.as_raw_fd());
+            consumers_clear(&backing.path, &ignored)?;
+            consumers_clear(&backing.path.join(&quarantine.name), &ignored)?;
+            Ok(())
+        })();
+        if let Err(reason) = admission {
+            quarantine
+                .restore(backing, &moved)
+                .with_context(|| format!("{reason:#}; rollback failed"))?;
+            let _ = guard.preserve_idle_after_restore(
+                &config.cache_dir,
+                &backing.path,
+                LIMITS.final_check,
+            );
+            return Err(reason);
         }
-        Ok(removed)
+        quarantine.validate(backing)?;
+        fs::remove_dir_all(backing.pinned.join(&quarantine.name))?;
+        backing.file.sync_all()?;
+        Ok(moved.len())
     }
 
     #[cfg(test)]

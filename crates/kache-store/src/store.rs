@@ -2830,6 +2830,8 @@ fn acquire_index_recovery_lock(db_path: &Path) -> Option<fs::File> {
         .truncate(false)
         .open(&lock_path)
         .ok()?;
+    #[cfg(unix)]
+    set_shared_index_permissions(db_path).ok()?;
     file.lock().ok()?;
     Some(file)
 }
@@ -2852,6 +2854,7 @@ fn set_shared_index_permissions(db_path: &Path) -> std::result::Result<(), SqlEr
             db_path.to_path_buf(),
             index_sidecar_path(db_path, "-wal"),
             index_sidecar_path(db_path, "-shm"),
+            index_sidecar_path(db_path, ".recovery-lock"),
         ] {
             let meta = match fs::metadata(&path) {
                 Ok(meta) => meta,

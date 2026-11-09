@@ -3280,6 +3280,19 @@ fn index_modes_respect_shared_directory_under_restrictive_umask() {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(directory_mode)).unwrap();
         let path = dir.path().join("index.db");
+        let lock_path = index_sidecar_path(&path, ".recovery-lock");
+        for existing in [false, true] {
+            if existing {
+                fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let lock = acquire_index_recovery_lock(&path).unwrap();
+            assert_eq!(
+                lock.metadata().unwrap().permissions().mode() & 0o777,
+                expected,
+                "recovery lock (directory {directory_mode:o}, existing {existing})"
+            );
+            drop(lock);
+        }
         for corrupt in [false, true] {
             if corrupt {
                 fs::write(&path, b"not a sqlite database").unwrap();
@@ -3289,6 +3302,7 @@ fn index_modes_respect_shared_directory_under_restrictive_umask() {
                 path.clone(),
                 index_sidecar_path(&path, "-wal"),
                 index_sidecar_path(&path, "-shm"),
+                lock_path.clone(),
             ] {
                 assert_eq!(
                     fs::metadata(&file).unwrap().permissions().mode() & 0o777,

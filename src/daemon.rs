@@ -7202,32 +7202,52 @@ impl Daemon {
 // ── Server (thin I/O shell) ──────────────────────────────────────
 
 fn spawn_periodic_gc(daemon: &Arc<Daemon>) -> Option<tokio::task::JoinHandle<()>> {
+    spawn_periodic_gc_with_pressure_interval(daemon, Duration::from_secs(60))
+}
+
+fn spawn_periodic_gc_with_pressure_interval(
+    daemon: &Arc<Daemon>,
+    pressure_interval: Duration,
+) -> Option<tokio::task::JoinHandle<()>> {
     if !daemon.config.automatic_maintenance_allowed() {
         return None;
     }
     let gc_daemon = daemon.clone();
+    let shared_owner = daemon.config.maintenance_owner.is_some() && daemon.config.auto_gc;
     Some(tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+        let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pressure = tokio::time::interval_at(
+            tokio::time::Instant::now() + pressure_interval,
+            pressure_interval,
+        );
+        pressure.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
-            tracing::info!("periodic GC sweep starting");
-            // Offload the blocking sweep so it never stalls an async worker —
-            // the accept loop and in-flight RemoteCheck stay responsive (#281).
-            let gc = gc_daemon.clone();
-            match tokio::task::spawn_blocking(move || {
-                gc.run_gc(
-                    GcPolicy::Automatic {
-                        max_age_hours: gc.config.gc_max_age_hours,
-                    },
-                    GcDriver::Periodic,
-                )
-            })
-            .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => tracing::warn!("periodic GC failed: {e}"),
-                Err(e) => tracing::warn!("periodic GC task panicked: {e}"),
+            tokio::select! {
+                _ = interval.tick() => {
+                    tracing::info!("periodic GC sweep starting");
+                    let gc = gc_daemon.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        gc.run_gc(
+                            GcPolicy::Automatic {
+                                max_age_hours: gc.config.gc_max_age_hours,
+                            },
+                            GcDriver::Periodic,
+                        )
+                    }).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => tracing::warn!("periodic GC failed: {e}"),
+                        Err(e) => tracing::warn!("periodic GC task panicked: {e}"),
+                    }
+                }
+                _ = pressure.tick(), if shared_owner => {
+                    let gc = gc_daemon.clone();
+                    match tokio::task::spawn_blocking(move || gc.sweep_under_size_pressure()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => tracing::warn!("periodic pressure check failed: {e}"),
+                        Err(e) => tracing::warn!("periodic pressure check panicked: {e}"),
+                    }
+                }
             }
         }
     }))

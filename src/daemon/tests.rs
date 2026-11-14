@@ -3457,6 +3457,87 @@ async fn non_owner_skips_automatic_gc_housekeeping_and_shared_maintenance() {
     assert!(!lock.exists(), "manual GC still performs housekeeping");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_owner_checks_pressure_after_another_process_populates_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    // SAFETY: geteuid has no preconditions.
+    config.maintenance_owner = Some(unsafe { libc::geteuid() }.to_string());
+    config.max_size = 1000;
+    let store = Store::open(&config).unwrap();
+    let (shard_config, shard) = add_budgeted_shard(&mut config, dir.path(), "shard", 1000);
+    let daemon = Arc::new(Daemon::new(config));
+    let task =
+        spawn_periodic_gc_with_pressure_interval(&daemon, Duration::from_millis(200)).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while crate::report::read_gc_stats(dir.path()).is_none()
+            || crate::report::read_gc_stats(&shard_config.cache_dir).is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let _main_gc = store.acquire_gc_lock().unwrap();
+        let _shard_gc = shard.acquire_gc_lock().unwrap();
+    }
+    put_upload_evict_entry(&store, dir.path(), "external_build", 1200, false);
+    put_upload_evict_entry(&shard, dir.path(), "external_shard", 1200, false);
+    let evicted = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let main_done = crate::report::read_gc_stats(dir.path())
+                .is_some_and(|stats| stats.entries_evicted == 1);
+            let shard_done = crate::report::read_gc_stats(&shard_config.cache_dir)
+                .is_some_and(|stats| stats.entries_evicted == 1);
+            if main_done && shard_done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    task.abort();
+    let _ = task.await;
+    let _main_gc = store.acquire_gc_lock().unwrap();
+    let _shard_gc = shard.acquire_gc_lock().unwrap();
+    assert!(evicted.is_ok(), "the owner did not sweep the shared stores");
+    assert!(!store.contains("external_build"));
+    assert!(!shard.contains("external_shard"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn periodic_shared_pressure_respects_disabled_gc_and_unset_owner() {
+    // SAFETY: geteuid has no preconditions.
+    let owner = unsafe { libc::geteuid() }.to_string();
+    for (maintenance_owner, auto_gc) in [(None, true), (Some(owner), false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path());
+        config.maintenance_owner = maintenance_owner;
+        config.auto_gc = auto_gc;
+        config.max_size = 1000;
+        let store = Store::open(&config).unwrap();
+        let daemon = Arc::new(Daemon::new(config));
+        let task =
+            spawn_periodic_gc_with_pressure_interval(&daemon, Duration::from_millis(20)).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while crate::report::read_gc_stats(dir.path()).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        put_upload_evict_entry(&store, dir.path(), "external_build", 1200, false);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        task.abort();
+        let _ = task.await;
+        let _gc = store.acquire_gc_lock().unwrap();
+        assert!(store.contains("external_build"));
+    }
+}
+
 #[test]
 fn periodic_gc_respects_auto_gc_disabled_but_requested_gc_still_evicts() {
     let dir = tempfile::tempdir().unwrap();

@@ -13,7 +13,7 @@ The daemon keeps network and maintenance work away from compiler processes. Loca
 - Replay durable upload intents after a restart.
 - Prefetch likely entries at the start of a build session.
 - Refresh the remote key index used by fallback planning.
-- Run garbage collection at startup and every six hours, including `[cache.volumes]` shards. When the store is over its size limit, also sweep after an upload or when a wrapper reports it.
+- Run garbage collection at startup and every six hours, including `[cache.volumes]` shards. When the store is over its size limit, also sweep after an upload or when a wrapper reports it. A configured maintenance owner's daemon additionally checks shared-store pressure every 60 seconds.
 - Flush entries that were stored without an fsync, every two seconds.
 - At the start of a build, copy large executables next to the paths their restore will write, so the restore only renames the copy into place.
 - When the machine is quiet, heal the blob index and compact `index.db`.

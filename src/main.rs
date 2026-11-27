@@ -518,6 +518,13 @@ enum Commands {
     #[command(display_order = 3)]
     Config,
 
+    /// Inspect Btrfs quota and filesystem pressure, headroom, and reclaim candidates
+    #[command(display_order = 15)]
+    Pressure {
+        #[command(subcommand)]
+        command: Option<PressureCommands>,
+    },
+
     /// Log in to the planner with your Kunobi account
     #[command(display_order = 31)]
     Login {
@@ -692,6 +699,11 @@ enum TargetCommands {
         paths: Vec<PathBuf>,
     },
 }
+#[derive(Subcommand)]
+enum PressureCommands {
+    /// Show effective quota limits, headroom, accounting health, and victim status
+    Status,
+}
 
 #[derive(Subcommand)]
 enum DaemonCommands {
@@ -756,6 +768,7 @@ fn command_supports_json(command: &Option<Commands>) -> bool {
         | Commands::Gc { .. }
         | Commands::Clean { .. }
         | Commands::Targets { .. }
+        | Commands::Pressure { .. }
         | Commands::Doctor { .. }
         | Commands::Stats { .. }
         | Commands::Explain { .. }
@@ -1366,6 +1379,9 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
         Some(Commands::Targets {
             command: Some(TargetCommands::Share { apply, paths }),
         }) => target_dedup::run(&config, &paths, apply, json),
+        Some(Commands::Pressure {
+            command: None | Some(PressureCommands::Status),
+        }) => managed_targets::cli::pressure_status(&config, json),
         #[cfg(unix)]
         Some(Commands::Init {
             shims: Some(dir),

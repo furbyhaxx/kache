@@ -42,6 +42,47 @@ fn due(last: u64, now: u64) -> bool {
     last == 0 || now < last || now - last >= INTERVAL.as_secs()
 }
 
+fn effective_usage(path: &Path) -> Option<VolumeUsage> {
+    #[cfg(unix)]
+    {
+        crate::managed_targets::pressure::effective_volume_usage(path)
+            .or_else(|| kache_fs::volume_usage(path))
+    }
+    #[cfg(not(unix))]
+    {
+        kache_fs::volume_usage(path)
+    }
+}
+
+/// Remove stale temporary staging files directly inside `cache_dir` without opening
+/// SQLite, so emergency recovery under EDQUOT/ENOSPC can regain metadata headroom first.
+fn reclaim_stale_temp_files(cache_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(60))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with(".tmp") || name.ends_with(".tmp")) {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && meta.modified().is_ok_and(|m| m < cutoff)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn below_floor(floor: u64, usage: Option<VolumeUsage>) -> bool {
     usage.is_some_and(|usage| floor <= usage.total && usage.free < floor)
 }
@@ -61,7 +102,7 @@ pub(crate) fn wanted(config: &Config) -> bool {
         && due(last_unrecorded(&config.cache_dir), now)
         && below_floor(
             config.auto_recover_min_free_bytes,
-            kache_fs::volume_usage(&config.cache_dir),
+            effective_usage(&config.cache_dir),
         )
 }
 
@@ -85,6 +126,7 @@ fn recover_with(config: &Config, record: impl FnOnce(&Path, u64) -> Result<()>) 
     if !wanted(config) {
         return Ok(());
     }
+    reclaim_stale_temp_files(&config.cache_dir);
     let store = Store::open(config)?;
     let Some(_lock) = store.try_gc_lock()? else {
         return Ok(());
@@ -107,16 +149,21 @@ fn recover_with(config: &Config, record: impl FnOnce(&Path, u64) -> Result<()>) 
         !keep_recovering(
             config.auto_recover_min_free_bytes,
             started.elapsed(),
-            kache_fs::volume_usage(&config.cache_dir),
+            effective_usage(&config.cache_dir),
         )
     })?;
     stats.duration_ms = started.elapsed().as_millis() as u64;
-    crate::report::record_gc_run(
+    if let Err(error) = crate::report::record_gc_run(
         config,
         "disk-recovery",
         crate::store::SweepOrigin::Automatic,
         &stats,
-    )?;
+    ) {
+        tracing::warn!(
+            store = %config.cache_dir.display(),
+            "cannot record disk recovery report after eviction: {error:#}"
+        );
+    }
     tracing::info!(
         store = %config.cache_dir.display(),
         entries = stats.entries_evicted,

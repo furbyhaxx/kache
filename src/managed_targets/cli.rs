@@ -444,6 +444,109 @@ mod unix_cli {
         }
         Ok(())
     }
+
+    pub(super) fn pressure_status(config: &Config, json: bool) -> Result<()> {
+        use crate::{
+            config::managed_storage::ManagedMount,
+            managed_targets::{
+                pressure::{PressurePolicy, measure, prioritize_victims},
+                reconcile::{LifecyclePolicy, reconcile as run_reconcile},
+            },
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let managed = Config::managed_storage()?;
+        let (measure_path, expect_btrfs) = match &managed {
+            Some(policy) => (
+                policy.mount.clone(),
+                matches!(policy.identity, ManagedMount::Btrfs { .. }),
+            ),
+            None => (config.cache_dir.clone(), false),
+        };
+        let policy = PressurePolicy::default();
+        let snapshot = measure(&measure_path, policy, expect_btrfs)
+            .with_context(|| format!("measuring volume pressure at {}", measure_path.display()))?;
+
+        let mut eligible_victims = Vec::new();
+        let mut blocked_victims = Vec::new();
+        if let Some(storage) = &managed {
+            let env = captured_env();
+            if let Ok(registry) = Registry::open_xdg(&env, storage) {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if let Ok(rec) = run_reconcile(
+                    storage,
+                    &registry,
+                    LifecyclePolicy::default(),
+                    &env,
+                    now,
+                    true,
+                ) {
+                    for b in prioritize_victims(&rec.backings) {
+                        eligible_victims.push(b.clone());
+                    }
+                    for b in &rec.backings {
+                        if !b.eligible_for_reap {
+                            blocked_victims.push(b.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if json {
+            #[derive(serde::Serialize)]
+            struct Body {
+                policy: PressurePolicy,
+                snapshot: crate::managed_targets::pressure::PressureSnapshot,
+                eligible_victims: Vec<crate::managed_targets::reconcile::BackingLifecycle>,
+                blocked_victims: Vec<crate::managed_targets::reconcile::BackingLifecycle>,
+            }
+            crate::machine::emit(
+                "pressure-status",
+                Body {
+                    policy,
+                    snapshot,
+                    eligible_victims,
+                    blocked_victims,
+                },
+                Vec::new(),
+            )?;
+        } else {
+            println!("Pressure status for {}:", snapshot.path.display());
+            println!(
+                "  filesystem: total={} MiB avail={} MiB",
+                snapshot.fs_total_bytes >> 20,
+                snapshot.fs_avail_bytes >> 20
+            );
+            println!(
+                "  effective:  limit={} MiB used={} MiB ({}%) headroom={} MiB",
+                snapshot.effective_limit_bytes >> 20,
+                snapshot.effective_used_bytes >> 20,
+                snapshot.utilization_pct,
+                snapshot.effective_headroom_bytes >> 20
+            );
+            if let Some(qg) = &snapshot.limiting_qgroup {
+                println!("  limiting-qgroup: {qg}");
+            }
+            println!("  qgroup-health: {:?}", snapshot.qgroup_health);
+            println!(
+                "  hysteresis: start={}% target={}% min-headroom={} MiB",
+                policy.start_utilization_pct,
+                policy.target_utilization_pct,
+                policy.min_headroom_bytes >> 20
+            );
+            println!("  state: {:?}", snapshot.state);
+            println!(
+                "  managed-victims: eligible={} blocked={}",
+                eligible_victims.len(),
+                blocked_victims.len()
+            );
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn provision(
@@ -519,5 +622,17 @@ pub(crate) fn lease(
     {
         let _ = (path, label, command);
         anyhow::bail!("managed target leases are only supported on Unix");
+    }
+}
+
+pub(crate) fn pressure_status(config: &Config, json: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        unix_cli::pressure_status(config, json)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (config, json);
+        anyhow::bail!("quota pressure status is only supported on Unix");
     }
 }

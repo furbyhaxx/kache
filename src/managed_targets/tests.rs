@@ -225,6 +225,35 @@ fn refuses_namespace_remote_and_workspace_collisions() {
 }
 
 #[test]
+fn self_linked_legacy_backing_and_sibling_branch_cutover() {
+    let f = Fixture::new();
+    f.init();
+    let p = match f.plan(&[]).unwrap() {
+        Decision::Ready(plan) => plan,
+        Decision::OptOut(_) => panic!("expected ready"),
+    };
+    // Legacy script created backing and target symlink without Kache registry entry.
+    fs::create_dir_all(&p.backing).unwrap();
+    std::os::unix::fs::symlink(&p.backing, f.repo().join("target")).unwrap();
+    assert!(matches!(f.plan(&[]).unwrap(), Decision::Ready(_)));
+
+    // Switching to a sibling branch under the same existing <owner>/<repo> container works
+    // while an unregistered branch payload at the target namespace is still rejected.
+    f.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let sibling_plan = match f.plan(&[]).unwrap() {
+        Decision::Ready(plan) => plan,
+        Decision::OptOut(_) => panic!("expected ready"),
+    };
+    fs::create_dir_all(&sibling_plan.backing).unwrap();
+    assert!(
+        f.plan(&[])
+            .unwrap_err()
+            .to_string()
+            .contains("unregistered")
+    );
+}
+
+#[test]
 fn explicit_cargo_placement_is_an_opt_out_and_scripts_do_not_run() {
     let mut f = Fixture::new();
     fs::write(

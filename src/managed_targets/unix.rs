@@ -552,6 +552,10 @@ pub(crate) fn plan_with_intents(
     let matching_intent = intents.iter().any(|intent| {
         intent.consumer.key() == self_key && intent.consumer.namespace == consumer.namespace
     });
+    // Adopting a pre-existing workspace target symlink that already points to this verified
+    // user-owned backing allows seamless cutover from legacy provisioning without overwriting.
+    let self_linked =
+        operation == Operation::Provision && existing_link.as_deref() == Some(backing.as_path());
     ensure!(
         matching.iter().all(
             |c| c.backing_identity.is_none() || c.backing_identity == consumer.backing_identity
@@ -559,27 +563,34 @@ pub(crate) fn plan_with_intents(
         "backing identity changed"
     );
     ensure!(
-        consumer.backing_identity.is_none() || !matching.is_empty() || matching_intent,
+        consumer.backing_identity.is_none()
+            || !matching.is_empty()
+            || matching_intent
+            || self_linked,
         "unregistered backing namespace"
     );
-    // Unregistered directories may contain an older slash-branch payload or foreign provenance.
+    // Unregistered branch directories (depth >= 3 under <owner>/<repo>/) may contain an older
+    // slash-branch payload or foreign provenance; container dirs (<owner>, <owner>/<repo>) only
+    // require mount-device consistency.
     let mut parent = policy.target_root();
-    for part in consumer.namespace.components() {
+    for (idx, part) in consumer.namespace.components().enumerate() {
         parent.push(part);
         if parent.exists() {
             ensure!(
                 ObjectId::read(&parent)?.device == mount.device,
                 "nested mount in backing namespace"
             );
-            let rel = parent.strip_prefix(policy.target_root()).unwrap();
-            let known_consumer = consumers.iter().any(|c| c.namespace.starts_with(rel));
-            let known_intent = intents
-                .iter()
-                .any(|i| i.consumer.namespace.starts_with(rel));
-            ensure!(
-                known_consumer || known_intent,
-                "unregistered backing namespace"
-            );
+            if idx >= 2 {
+                let rel = parent.strip_prefix(policy.target_root()).unwrap();
+                let known_consumer = consumers.iter().any(|c| c.namespace.starts_with(rel));
+                let known_intent = intents
+                    .iter()
+                    .any(|i| i.consumer.namespace.starts_with(rel));
+                ensure!(
+                    known_consumer || known_intent || self_linked,
+                    "unregistered backing namespace"
+                );
+            }
         }
     }
     if operation == Operation::Absorb && backing.exists() {

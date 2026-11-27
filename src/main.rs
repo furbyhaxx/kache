@@ -519,7 +519,7 @@ enum Commands {
     Config,
 
     /// Inspect Btrfs quota and filesystem pressure, headroom, and reclaim candidates
-    #[command(display_order = 15)]
+    #[command(hide = true, subcommand_required = false)]
     Pressure {
         #[command(subcommand)]
         command: Option<PressureCommands>,

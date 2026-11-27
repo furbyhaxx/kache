@@ -95,8 +95,9 @@ impl Directory {
             "foreign directory: {}",
             self.path.display()
         );
+        // Allow root/self-owned group-shared roots (e.g. /mnt/Projects 2775); reject world-writable non-sticky.
         ensure!(
-            m.mode() & 0o022 == 0 || m.mode() & libc::S_ISVTX != 0,
+            m.mode() & 0o002 == 0 || m.mode() & libc::S_ISVTX != 0,
             "unprotected writable directory: {}",
             self.path.display()
         );

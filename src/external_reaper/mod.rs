@@ -702,6 +702,45 @@ mod linux {
         clear(config, store, backing, adoption_id, &guard, &ignored).map(Some)
     }
 
+    fn usage_projection(backing: &Backing) -> anyhow::Result<Option<File>> {
+        let path = backing.pinned.join(".usage");
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        Ok(valid_usage_projection(backing, &file)?.then_some(file))
+    }
+
+    fn valid_usage_projection(backing: &Backing, file: &File) -> anyhow::Result<bool> {
+        let metadata = file.metadata()?;
+        let path = fs::symlink_metadata(backing.pinned.join(".usage"))?;
+        if !path.is_dir() || path.dev() != metadata.dev() || path.ino() != metadata.ino() {
+            return Ok(false);
+        }
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        for (index, entry) in fs::read_dir(pinned)?.enumerate() {
+            let entry = entry?;
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            if index >= 4096
+                || bytes.len() != 64
+                || !bytes
+                    .iter()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                || !entry.file_type()?.is_symlink()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn clear(
         config: &Config,
         store: &Store,
@@ -711,6 +750,7 @@ mod linux {
         ignored: &[RawFd],
     ) -> anyhow::Result<usize> {
         let paths = entries(&backing.pinned)?;
+        let usage = usage_projection(backing)?;
         let quarantine = Quarantine::create(backing, adoption_id)?;
         let mut moved = Vec::new();
         let admission = (|| -> anyhow::Result<()> {
@@ -718,6 +758,9 @@ mod linux {
                 ensure!(backing.validate(store)? == adoption_id, "adoption changed");
                 quarantine.validate(backing)?;
                 let name = path.file_name().context("missing entry name")?;
+                if usage.is_some() && name == ".usage" {
+                    continue;
+                }
                 rename_entry(&backing.file, &quarantine.file, name)?;
                 moved.push(name.to_os_string());
             }
@@ -733,13 +776,23 @@ mod linux {
                 "Cargo locks changed"
             );
             ensure!(
-                entries(&backing.pinned)?
-                    .iter()
-                    .all(|path| path.file_name() == Some(quarantine.name.as_os_str())),
+                entries(&backing.pinned)?.iter().all(|path| {
+                    path.file_name() == Some(quarantine.name.as_os_str())
+                        || (usage.is_some() && path.file_name() == Some(OsStr::new(".usage")))
+                }),
                 "backing entries appeared during admission"
             );
+            if let Some(usage) = &usage {
+                ensure!(
+                    valid_usage_projection(backing, usage)?,
+                    ".usage projection changed"
+                );
+            }
             let mut ignored = ignored.to_vec();
             ignored.push(quarantine.file.as_raw_fd());
+            if let Some(usage) = &usage {
+                ignored.push(usage.as_raw_fd());
+            }
             consumers_clear(&backing.path, &ignored)?;
             consumers_clear(&backing.path.join(&quarantine.name), &ignored)?;
             Ok(())

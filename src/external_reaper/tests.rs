@@ -535,6 +535,15 @@ mod tests {
         let inode = fs::metadata(&f.target).unwrap().ino();
         assert_eq!(fs::metadata(&f.target).unwrap().mode() & 0o7777, 0o2755);
         let link = fs::read_link(f.workspace.join("target")).unwrap();
+        let adoption = f.store.list_adoptions().unwrap().remove(0);
+        let usage = f.target.join(".usage");
+        fs::create_dir(&usage).unwrap();
+        let backlink = usage.join("a".repeat(64));
+        symlink(&f.workspace, &backlink).unwrap();
+        let stale = usage.join("b".repeat(64));
+        let missing = f.workspace.join("deleted-checkout");
+        symlink(&missing, &stale).unwrap();
+        let usage_inode = fs::metadata(&usage).unwrap().ino();
         fs::write(f.target.join("Cargo.toml"), "disposable").unwrap();
         fs::create_dir(f.target.join(".git")).unwrap();
         fs::write(f.target.join(".git/config"), "disposable").unwrap();
@@ -559,7 +568,10 @@ mod tests {
             assert_eq!(fs::metadata(quarantine).unwrap().mode() & 0o7777, 0o700);
         })));
         assert!(f.reap().unwrap().unwrap() > 0);
-        assert!(entries(&f.target).unwrap().is_empty());
+        assert_eq!(entries(&f.target).unwrap(), vec![usage.clone()]);
+        assert_eq!(fs::metadata(&usage).unwrap().ino(), usage_inode);
+        assert_eq!(fs::read_link(backlink).unwrap(), f.workspace);
+        assert_eq!(fs::read_link(stale).unwrap(), missing);
         assert_eq!(
             fs::read_to_string(outside.join("keep")).unwrap(),
             "outside consent"
@@ -568,7 +580,101 @@ mod tests {
         assert_eq!(fs::read_link(f.workspace.join("target")).unwrap(), link);
         assert!(f.workspace.join("target").is_dir());
         let file = File::open(&f.target).unwrap();
-        assert!(f.store.verify_adoption(&file).unwrap().is_some());
+        let verified = f.store.verify_adoption(&file).unwrap().unwrap();
+        assert_eq!(verified.id, adoption.id);
+        assert_eq!(verified.identity, adoption.identity);
+        assert_eq!(f.store.list_adoptions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn usage_symlink_is_payload_and_never_traversed() {
+        if isolated("usage_symlink_is_payload_and_never_traversed") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        let outside = f.workspace.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), "outside consent").unwrap();
+        symlink(&outside, f.target.join(".usage")).unwrap();
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(f.reap().unwrap().unwrap() > 0);
+        assert!(entries(&f.target).unwrap().is_empty());
+        assert_eq!(
+            fs::read_to_string(outside.join("keep")).unwrap(),
+            "outside consent"
+        );
+    }
+
+    #[test]
+    fn malformed_usage_does_not_shelter_payload() {
+        if isolated("malformed_usage_does_not_shelter_payload") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        let usage = f.target.join(".usage");
+        fs::create_dir_all(usage.join("payload/nested")).unwrap();
+        fs::write(usage.join("a".repeat(64)), "not a backlink").unwrap();
+        fs::write(usage.join("payload/nested/artifact"), "disposable").unwrap();
+        symlink(&f.workspace, usage.join("b".repeat(64))).unwrap();
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(f.reap().unwrap().unwrap() > 0);
+        assert!(entries(&f.target).unwrap().is_empty());
+        assert!(f.workspace.is_dir());
+    }
+
+    #[test]
+    fn usage_payload_appearing_during_admission_rolls_back() {
+        if isolated("usage_payload_appearing_during_admission_rolls_back") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        let usage = f.target.join(".usage");
+        fs::create_dir(&usage).unwrap();
+        symlink(&f.workspace, usage.join("a".repeat(64))).unwrap();
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        WHILE_ADMITTING.set(Some(Box::new(move |_| {
+            fs::write(usage.join("payload"), "late data").unwrap();
+        })));
+        assert!(format!("{:#}", f.reap().unwrap_err()).contains(".usage projection changed"));
+        assert!(f.fingerprint().exists());
+        assert!(f.target.join(".usage/payload").exists());
+        assert!(
+            !entries(&f.target)
+                .unwrap()
+                .iter()
+                .any(|path| path.file_name().is_some_and(is_quarantine_name))
+        );
+    }
+
+    #[test]
+    fn usage_symlink_swap_during_admission_rolls_back() {
+        if isolated("usage_symlink_swap_during_admission_rolls_back") {
+            return;
+        }
+        let mut f = Fixture::new(true);
+        let usage = f.target.join(".usage");
+        fs::create_dir(&usage).unwrap();
+        let saved = f.workspace.join("saved-usage");
+        let outside = f.workspace.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), "outside consent").unwrap();
+        assert_eq!(f.reap().unwrap(), None);
+        std::thread::sleep(Duration::from_millis(1200));
+        let destination = outside.clone();
+        WHILE_ADMITTING.set(Some(Box::new(move |_| {
+            fs::rename(&usage, saved).unwrap();
+            symlink(destination, usage).unwrap();
+        })));
+        assert!(format!("{:#}", f.reap().unwrap_err()).contains(".usage projection changed"));
+        assert!(f.fingerprint().exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("keep")).unwrap(),
+            "outside consent"
+        );
+        assert_eq!(fs::read_link(f.target.join(".usage")).unwrap(), outside);
     }
 
     #[test]

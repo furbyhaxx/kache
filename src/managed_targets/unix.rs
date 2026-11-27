@@ -117,8 +117,6 @@ pub(crate) fn verify_mount(policy: &ManagedStorage) -> Result<ObjectId> {
                     hex::encode(fsid).eq_ignore_ascii_case(&uuid.replace('-', "")),
                     "filesystem UUID mismatch"
                 );
-                let device_number =
-                    format!("{}:{}", libc::major(id.device), libc::minor(id.device));
                 let text = fs::read_to_string("/proc/self/mountinfo")?;
                 let entries: Vec<_> = text
                     .lines()
@@ -135,11 +133,11 @@ pub(crate) fn verify_mount(policy: &ManagedStorage) -> Result<ObjectId> {
                 );
                 let (fields, right) = &entries[0];
 
+                // Btrfs assigns each subvolume its own anonymous st_dev distinct from
+                // mountinfo's superblock major:minor; UUID (BTRFS_IOC_FS_INFO) + fstype + subvol root are authoritative.
                 ensure!(
-                    right.starts_with("btrfs ")
-                        && fields[2] == device_number
-                        && Path::new(fields[3]) == subvolume,
-                    "Btrfs UUID/device/subvolume mismatch"
+                    right.starts_with("btrfs ") && Path::new(fields[3]) == subvolume,
+                    "Btrfs fstype/subvolume mismatch"
                 );
             }
             #[cfg(not(target_os = "linux"))]

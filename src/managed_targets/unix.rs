@@ -57,9 +57,10 @@ pub(crate) fn checked_path(path: &Path, owned: bool) -> Result<()> {
                     );
                 }
                 if owned {
+                    // Allow root/self-owned group-shared roots (e.g. /mnt/Projects 2775); reject world-writable non-sticky.
                     ensure!(
-                        m.mode() & 0o022 == 0 || m.mode() & libc::S_ISVTX != 0,
-                        "writable ancestor: {}",
+                        m.mode() & 0o002 == 0 || m.mode() & libc::S_ISVTX != 0,
+                        "world-writable ancestor: {}",
                         current.display()
                     );
                 }

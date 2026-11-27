@@ -1373,7 +1373,7 @@ fn the_gc_summary_has_a_line_per_shard_it_swept() {
     assert_eq!(
         shard_store_lines(&config),
         vec![format!(
-            "Volume shard {}: {} / {} · 2 entries",
+            "Volume shard {}: {} indexed blob content · size-GC budget {} · 2 entries",
             shard_config.cache_dir.display(),
             ByteSize(shard.physical_size().unwrap()),
             ByteSize(1000),
@@ -1382,7 +1382,7 @@ fn the_gc_summary_has_a_line_per_shard_it_swept() {
 }
 
 #[test]
-fn gc_summary_compares_deduplicated_blob_bytes_with_the_limit() {
+fn gc_summary_distinguishes_total_indexed_content_from_the_eviction_budget() {
     let dir = tempfile::tempdir().unwrap();
     let config = save_manifest_config(dir.path().join("cache"), None);
     let store = Store::open(&config).unwrap();
@@ -1407,11 +1407,11 @@ fn gc_summary_compares_deduplicated_blob_bytes_with_the_limit() {
     assert_eq!(store.physical_size().unwrap(), 60);
     assert_eq!(
         gc_store_usage(&store, 90, None).unwrap(),
-        "60 B / 90 B · 2 entries"
+        "60 B indexed blob content · size-GC budget 90 B · 2 entries"
     );
     assert_eq!(
         gc_store_usage(&store, 0, None).unwrap(),
-        "60 B / 0 B · 2 entries"
+        "60 B indexed blob content · size-GC budget 0 B · 2 entries"
     );
 }
 
@@ -2138,13 +2138,16 @@ fn fully_retained_eviction_has_a_cleanup_path() {
     let mut stats = gc_stats(0, 0, 0);
     stats.entries_unreclaimable = 1;
     let msg = describe_eviction(&stats, false);
-    assert!(msg.contains("1 entry cloned"), "{msg}");
+    assert!(msg.contains("share blocks with 1 entry."), "{msg}");
     assert!(msg.contains("kache clean --stale 14d --dry-run"), "{msg}");
-    assert!(msg.contains("then run it again"), "{msg}");
+    assert!(
+        msg.contains("excludes positively identified shared bytes"),
+        "{msg}"
+    );
 
     stats.bytes_held = 3 * 1024 * 1024 * 1024;
     let msg = describe_eviction(&stats, false);
-    assert!(msg.contains("1 entry (3.0 GiB) cloned"), "{msg}");
+    assert!(msg.contains("1 entry (3.0 GiB)"), "{msg}");
 }
 
 #[test]

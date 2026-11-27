@@ -178,9 +178,8 @@ enum Commands {
         no_pager: bool,
     },
 
-    /// Evict cache entries by the size and age limits, as the daemon does.
-    /// Kept for scripts
-    #[command(hide = true)]
+    /// Evict cache entries by the size and age limits, as the daemon does
+    #[command(display_order = 13)]
     Gc {
         /// Evict entries older than this duration (e.g. 7d, 24h)
         #[arg(long, conflicts_with = "stale_schema")]
@@ -253,9 +252,8 @@ enum Commands {
         tracked: bool,
     },
 
-    /// Show tracked target directories. Kept for scripts; `kache clean
-    /// --dry-run` shows the same targets
-    #[command(hide = true, subcommand_required = false)]
+    /// Provision, migrate, and inspect Cargo target directories
+    #[command(display_order = 14, subcommand_required = false)]
     Targets {
         #[command(subcommand)]
         command: Option<TargetCommands>,
@@ -519,7 +517,7 @@ enum Commands {
     Config,
 
     /// Inspect Btrfs quota and filesystem pressure, headroom, and reclaim candidates
-    #[command(hide = true, subcommand_required = false)]
+    #[command(display_order = 15, subcommand_required = false)]
     Pressure {
         #[command(subcommand)]
         command: Option<PressureCommands>,
@@ -2880,6 +2878,9 @@ mod tests {
                 "stats",
                 "clean",
                 "monitor",
+                "gc",
+                "targets",
+                "pressure",
                 "explain",
                 "list",
                 "sync",

@@ -371,6 +371,43 @@ pub(crate) fn effective_volume_usage(path: &Path) -> Option<VolumeUsage> {
     measure(path, PressurePolicy::default(), false).map(|snap| snap.effective_volume_usage())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum BtrfsQuotaMode {
+    Qgroup,
+    Squota,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_quota_mode(stdout: &[u8]) -> Option<BtrfsQuotaMode> {
+    let stdout = std::str::from_utf8(stdout).ok()?;
+    let mode = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Mode:"))?;
+    match mode.split_whitespace().next()? {
+        "squota" => Some(BtrfsQuotaMode::Squota),
+        "qgroup" | "full" => Some(BtrfsQuotaMode::Qgroup),
+        _ => None,
+    }
+}
+
+pub(crate) fn btrfs_quota_mode(path: &Path) -> Option<BtrfsQuotaMode> {
+    #[cfg(target_os = "linux")]
+    {
+        let output = Command::new("btrfs")
+            .env("LC_ALL", "C")
+            .args(["quota", "status"])
+            .arg(path)
+            .output()
+            .ok()?;
+        if output.status.success() {
+            return parse_quota_mode(&output.stdout);
+        }
+    }
+    let _ = path;
+    None
+}
+
 /// Priority order for coordinated managed-target reclamation:
 /// 1. Eligible orphaned backings (5m grace elapsed)
 /// 2. Eligible explicit-ephemeral backings (30m idle elapsed)
@@ -403,6 +440,19 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn quota_mode_uses_the_kernel_report_not_matching_usage_counters() {
+        assert_eq!(
+            parse_quota_mode(b"Enabled: yes\n  Mode: squota (simplified accounting)\n"),
+            Some(BtrfsQuotaMode::Squota)
+        );
+        assert_eq!(
+            parse_quota_mode(b"Enabled: yes\n  Mode: qgroup (full accounting)\n"),
+            Some(BtrfsQuotaMode::Qgroup)
+        );
+        assert_eq!(parse_quota_mode(b"Enabled: no\n"), None);
+    }
 
     #[test]
     fn parses_btrfs_json_leaf_and_ancestor_limits_and_inconsistency() {

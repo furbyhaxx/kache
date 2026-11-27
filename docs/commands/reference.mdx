@@ -157,7 +157,9 @@ Set `cache.gc_evict_shared = true` or `KACHE_GC_EVICT_SHARED=1` to restore the o
 
 Eviction flushes any entries still pending durability before it judges them (see [Architecture](/docs/how-it-works/architecture)).
 
-`kache gc` (evict by the size and age limits now, as the daemon does), `kache purge` and `kache targets` still work as they did, for scripts written before `clean` took them over. They are hidden from `--help`.
+`kache gc` runs the size and age eviction policies on demand. Its indexed blob total counts content once per deduplicated blob, not allocated disk space or Btrfs quota usage. The size-GC budget is a separate value. Run `kache pressure status` for filesystem headroom and Btrfs quota usage; use an account permitted to query qgroups. With Btrfs simple quotas (`squota`), shared extents are charged to the subvolume that originally allocated them until the last reference is gone.
+
+`kache targets` manages target provisioning, absorb, adoption and lifecycle status. Repository-root Cargo workspaces use `owner/repository/branch` under the managed target root; independent nested Cargo workspaces use `owner/repository/+workspaces/<workspace-hash>/branch` so their build outputs cannot collide. `kache purge` is a hidden compatibility command for older scripts.
 
 ### Sharing target files
 

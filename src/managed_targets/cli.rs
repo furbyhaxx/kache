@@ -449,7 +449,9 @@ mod unix_cli {
         use crate::{
             config::managed_storage::ManagedMount,
             managed_targets::{
-                pressure::{PressurePolicy, measure, prioritize_victims},
+                pressure::{
+                    BtrfsQuotaMode, PressurePolicy, btrfs_quota_mode, measure, prioritize_victims,
+                },
                 reconcile::{LifecyclePolicy, reconcile as run_reconcile},
             },
         };
@@ -466,6 +468,11 @@ mod unix_cli {
         let policy = PressurePolicy::default();
         let snapshot = measure(&measure_path, policy, expect_btrfs)
             .with_context(|| format!("measuring volume pressure at {}", measure_path.display()))?;
+        let quota_mode = if expect_btrfs || !snapshot.qgroups.is_empty() {
+            btrfs_quota_mode(&measure_path)
+        } else {
+            None
+        };
 
         let mut eligible_victims = Vec::new();
         let mut blocked_victims = Vec::new();
@@ -500,6 +507,7 @@ mod unix_cli {
             #[derive(serde::Serialize)]
             struct Body {
                 policy: PressurePolicy,
+                quota_mode: Option<BtrfsQuotaMode>,
                 snapshot: crate::managed_targets::pressure::PressureSnapshot,
                 eligible_victims: Vec<crate::managed_targets::reconcile::BackingLifecycle>,
                 blocked_victims: Vec<crate::managed_targets::reconcile::BackingLifecycle>,
@@ -508,6 +516,7 @@ mod unix_cli {
                 "pressure-status",
                 Body {
                     policy,
+                    quota_mode,
                     snapshot,
                     eligible_victims,
                     blocked_victims,
@@ -530,6 +539,16 @@ mod unix_cli {
             );
             if let Some(qg) = &snapshot.limiting_qgroup {
                 println!("  limiting-qgroup: {qg}");
+            }
+            match quota_mode {
+                Some(BtrfsQuotaMode::Squota) => {
+                    println!("  quota-mode: squota (extent-owner accounting, not store size)")
+                }
+                Some(BtrfsQuotaMode::Qgroup) => println!("  quota-mode: qgroup (full accounting)"),
+                None if expect_btrfs || !snapshot.qgroups.is_empty() => {
+                    println!("  quota-mode: unknown")
+                }
+                None => {}
             }
             println!("  qgroup-health: {:?}", snapshot.qgroup_health);
             println!(

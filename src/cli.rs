@@ -3009,9 +3009,9 @@ pub(crate) fn describe_eviction(stats: &crate::store::GcStats, over_limit: bool)
 
     if stats.entries_unreclaimable > 0 {
         let mut msg = format!(
-            "nothing reclaimable on disk.\n  {} {}{} cloned into build outputs \
-             (same bytes as target/, not extra).\n  Remove stale outputs with \
-             `kache clean --stale 14d --dry-run`, then run it again.",
+            "no disk space reclaimed by this sweep.\n  Live files still share blocks with {} {}{}. \
+             Size GC excludes positively identified shared bytes from its budget calculation.\n  \
+             Inspect stale outputs with `kache clean --stale 14d --dry-run`.",
             stats.entries_unreclaimable,
             plural(stats.entries_unreclaimable),
             held_bytes_note(stats.bytes_held),
@@ -4451,7 +4451,7 @@ fn human_gc_output(json: bool) -> bool {
 
 fn gc_store_usage(store: &Store, max_size: u64, filesystem_bytes: Option<u64>) -> Result<String> {
     Ok(format!(
-        "{} / {} · {}",
+        "{} indexed blob content · size-GC budget {} · {}",
         ByteSize(store.physical_size()?),
         crate::config::describe_max_size(max_size, filesystem_bytes),
         term::counted(store.entry_count()? as u64, "entry", "entries")

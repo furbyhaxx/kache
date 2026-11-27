@@ -12,6 +12,7 @@
     "benchmarks",
     "monitor",
     "deduplication",
+    "managed-targets",
     "commands"
   ]
 }

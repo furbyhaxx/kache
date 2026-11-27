@@ -1,0 +1,30 @@
+# Managed target planning internals
+
+The fork includes a Unix-only internal managed-target planner and owner-private
+inventory foundation. There is no provisioning CLI, migration, automatic registration
+or cleanup behavior in this slice.
+
+Planning uses `cargo locate-project --workspace` without dependency resolution or
+build scripts. Explicit Cargo target/build directories (including environment and
+ancestor/Cargo-home configuration) opt out; included Cargo configuration also opts
+out conservatively. Git-local environment variables are removed before discovery.
+
+Plans record observed workspace, worktree and common repository identities, Git
+provenance and backing namespace. Sharing requires the same repository and relative
+workspace; slash-branch overlap, remote-host collisions, unregistered backing paths,
+symlinks and foreign-owned paths fail closed. Detached, unborn and non-Git workspaces
+have deterministic fallback namespaces. Btrfs verification requires a matching UUID,
+mountpoint and subvolume; the generic backend checks the configured device.
+
+The registry belongs beneath resolved XDG state home (`kache/managed-targets`),
+outside the entire configured build device. This deliberately rejects even another
+subvolume on that device. Files are owner-private, bounded, atomically replaced and
+synced, with a serialized inventory update lock. Inventory tracks consumers and
+pending intents only: it neither grants cleanup consent nor adopts payloads.
+Backlinks are never read as authority.
+
+Plans are snapshots, not locks or live-build safety proofs. Inode identities survive
+renames but cannot establish destruction or exclude inode reuse. Future transactions
+must revalidate identities and mount placement, acquire reservations, prove idleness,
+and use existing store consent authority before touching payloads. No crash recovery
+of payload transactions, leases, reconciliation or non-Unix backend is claimed here.

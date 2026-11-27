@@ -34,6 +34,7 @@ mod index_compact;
 #[cfg(unix)]
 mod init_shell;
 mod key_env;
+mod managed_targets;
 use kache_store::link;
 mod cache_remote;
 mod link_probe;

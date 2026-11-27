@@ -1127,7 +1127,7 @@ impl std::fmt::Display for ExternalTargetAdoptionError {
             ),
             Self::StaleAdoption { id, path } => write!(
                 f,
-                "cannot prove overlap safety: adoption {id} at {} changed; release it by id",
+                "cannot prove overlap safety: adoption {id} at {} no longer verifies; inspect `kache targets reconcile --dry-run` (missing does not prove obsolete); only after reviewing moved/bind aliases and confirming consent is obsolete, run `kache targets release {id}`; no files will be deleted",
                 path.display()
             ),
             Self::IncompatibleMount { path, existing } => write!(
@@ -5360,14 +5360,18 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     }
 
     fn external_inventory_directory(&self, create: bool) -> Result<PathBuf> {
-        let runtime = &self.config.runtime_dir;
-        if runtime != &self.config.cache_dir {
+        Self::external_inventory_directory_for(&self.config, create)
+    }
+
+    fn external_inventory_directory_for(config: &Config, create: bool) -> Result<PathBuf> {
+        let runtime = &config.runtime_dir;
+        if runtime != &config.cache_dir {
             match fs::symlink_metadata(runtime.join(EXTERNAL_TARGET_INVENTORY_DB)) {
                 Ok(_) => return Ok(runtime.clone()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
-            let legacy = &self.config.cache_dir;
+            let legacy = &config.cache_dir;
             let private_legacy = || -> Result<()> {
                 inventory_private_metadata(&fs::metadata(legacy)?, legacy, true)?;
                 let database = legacy.join(EXTERNAL_TARGET_INVENTORY_DB);
@@ -5873,8 +5877,20 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     ///
     /// Reports malformed records or inventory access failures.
     pub fn list_adoptions(&self) -> ExternalTargetAdoptionResult<Vec<ExternalTargetAdoption>> {
-        let Some(db) =
-            open_external_target_inventory(&self.external_inventory_directory(false)?, false)?
+        Self::read_adoptions(&self.config)
+    }
+
+    /// Read consent inventory without opening, creating or migrating the cache index.
+    ///
+    /// # Errors
+    /// Reports malformed records or inventory access failures.
+    pub fn read_adoptions(
+        config: &Config,
+    ) -> ExternalTargetAdoptionResult<Vec<ExternalTargetAdoption>> {
+        let Some(db) = open_external_target_inventory(
+            &Self::external_inventory_directory_for(config, false)?,
+            false,
+        )?
         else {
             return Ok(Vec::new());
         };

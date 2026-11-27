@@ -5075,6 +5075,57 @@ mod external_target_inventory {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires a private user and mount namespace"]
+    fn external_target_adoption_rejects_bind_alias_and_renamed_overlap() {
+        let _serial = serialize_inventory_tests();
+        let f = Fixture::new();
+        let roots = [f.allowed.clone()];
+        let adoption = f.store.adopt_external_target(&f.backing, &roots).unwrap();
+        let alias = f.allowed.join("alias");
+        fs::create_dir(&alias).unwrap();
+        assert!(
+            std::process::Command::new("mount")
+                .arg("--bind")
+                .arg(&f.backing)
+                .arg(&alias)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(matches!(
+            f.store.adopt_external_target(&alias, &roots),
+            Err(ExternalTargetAdoptionError::IncompatibleMount { .. })
+        ));
+        let child = alias.join("nested");
+        fs::create_dir(&child).unwrap();
+        assert!(matches!(
+            f.store.adopt_external_target(&child, &roots),
+            Err(ExternalTargetAdoptionError::IncompatibleMount { .. })
+        ));
+        let parent = f.allowed.join("parent");
+        fs::create_dir(&parent).unwrap();
+        let moved = parent.join("renamed");
+        fs::rename(&f.backing, &moved).unwrap();
+        assert!(matches!(
+            f.store.adopt_external_target(&child, &roots),
+            Err(ExternalTargetAdoptionError::StaleAdoption { .. })
+        ));
+        assert!(matches!(
+            f.store.adopt_external_target(&parent, &roots),
+            Err(ExternalTargetAdoptionError::StaleAdoption { .. })
+        ));
+        assert_eq!(f.store.list_adoptions().unwrap(), vec![adoption]);
+        assert!(
+            std::process::Command::new("umount")
+                .arg(&alias)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn external_target_adoption_rejects_overlapping_and_stale_roots() {
         let _serial = serialize_inventory_tests();
         let f = Fixture::new();

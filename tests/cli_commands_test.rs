@@ -2359,6 +2359,56 @@ fn targets_adoption_status_reports_verified_identity_in_human_and_json() {
     assert_eq!(replaced["external_targets"][0]["adopted"], false);
     assert!(replaced["external_targets"][0]["adoption_id"].is_null());
     assert_eq!(std::fs::read(moved.join("keep")).unwrap(), b"preserve");
+    let inventory = e.cache.join("external-target-inventory.db");
+    let before = std::fs::read(&inventory).unwrap();
+    let preview = e
+        .cmd()
+        .args(["targets", "reconcile", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(json["adoptions"][0]["status"], "replaced");
+    let preview = e
+        .cmd()
+        .args(["targets", "status", "--candidate"])
+        .arg(&moved)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(json["adoptions"][0]["status"], "moved");
+    assert_eq!(std::fs::read(&inventory).unwrap(), before);
+    let blocked = e
+        .cmd()
+        .args(["targets", "adopt", "--yes"])
+        .arg(&backing)
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    let error = String::from_utf8_lossy(&blocked.stderr);
+    assert!(error.contains(&format!("adoption {id}")), "{error}");
+    assert!(error.contains("reconcile --dry-run"), "{error}");
+    assert!(error.contains(&format!("release {id}")), "{error}");
+    e.cmd()
+        .args(["targets", "release", &id.to_string()])
+        .assert()
+        .success();
+    e.cmd()
+        .args(["targets", "adopt", "--yes"])
+        .arg(&backing)
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(moved.join("keep")).unwrap(), b"preserve");
 }
 
 #[cfg(target_os = "linux")]

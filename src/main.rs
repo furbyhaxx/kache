@@ -623,6 +623,16 @@ enum TargetCommands {
     },
     /// List external target consent records
     Adoptions,
+    /// Report adoption identities without changing consent or inventory
+    #[command(visible_alias = "status")]
+    Reconcile {
+        /// Explicit preview (reconciliation is always read-only)
+        #[arg(long)]
+        dry_run: bool,
+        /// Candidate backing directories to check for moved identities; no recursive scan
+        #[arg(long, value_name = "PATH")]
+        candidate: Vec<PathBuf>,
+    },
     /// Share target files with blobs the store already holds
     Share {
         /// Clone each match from the stored blob. Without this, only report.
@@ -1273,6 +1283,13 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
         Some(Commands::Targets {
             command: Some(TargetCommands::Adoptions),
         }) => cli::target_adoptions(&config, json),
+        Some(Commands::Targets {
+            command:
+                Some(TargetCommands::Reconcile {
+                    dry_run: _,
+                    candidate,
+                }),
+        }) => cli::target_reconcile(&config, &candidate, json),
         Some(Commands::Targets {
             command: Some(TargetCommands::Share { apply, paths }),
         }) => target_dedup::run(&config, &paths, apply, json),

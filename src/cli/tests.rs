@@ -10806,3 +10806,103 @@ fn a_declined_store_is_the_latest_compile_and_a_fallback_run_is_not() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn adoption_reconciliation_empty_preview_creates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::test_support::test_config(dir.path().join("absent"));
+    assert!(reconcile_adoptions(&config, &[]).unwrap().is_empty());
+    target_adoptions(&config, true).unwrap();
+    assert!(!config.cache_dir.exists());
+    assert!(!config.runtime_dir.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn adoption_reconciliation_stale_poison_requires_reviewed_release() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(dir.path())
+        .unwrap();
+    let config = crate::test_support::test_config(cache.path().to_path_buf());
+    let root = dir.path().join("storage");
+    let original = root.join("old");
+    let moved = root.join("renamed");
+    let unrelated = root.join("unrelated");
+    fs::create_dir_all(&original).unwrap();
+    fs::create_dir(&unrelated).unwrap();
+    fs::write(original.join("keep"), b"payload").unwrap();
+    let store = Store::open(&config).unwrap();
+    let adoption = store
+        .adopt_external_target(&original, std::slice::from_ref(&root))
+        .unwrap();
+    let inventory_before = Store::read_adoptions(&(&config).into()).unwrap();
+    assert_eq!(
+        reconcile_adoptions(&config, &[]).unwrap()[0].status,
+        "verified"
+    );
+    fs::rename(&original, &moved).unwrap();
+    let rows = reconcile_adoptions(&config, &[]).unwrap();
+    assert_eq!(rows[0].status, "missing");
+    assert!(rows[0].reason.contains("not proof"));
+    let rows = reconcile_adoptions(&config, std::slice::from_ref(&moved)).unwrap();
+    assert_eq!(rows[0].status, "moved");
+    assert_eq!(rows[0].verified_path.as_ref(), Some(&moved));
+    fs::create_dir(&original).unwrap();
+    assert_eq!(
+        reconcile_adoptions(&config, &[]).unwrap()[0].status,
+        "replaced"
+    );
+    fs::remove_dir(&original).unwrap();
+    symlink(&moved, &original).unwrap();
+    let rows = reconcile_adoptions(&config, &[]).unwrap();
+    assert_eq!(rows[0].status, "unknown");
+    assert!(!rows[0].reason.is_empty());
+    fs::remove_file(&original).unwrap();
+    assert_eq!(
+        Store::read_adoptions(&(&config).into()).unwrap(),
+        inventory_before
+    );
+    let error = store
+        .adopt_external_target(&unrelated, std::slice::from_ref(&root))
+        .unwrap_err();
+    let diagnostic = error.to_string();
+    assert!(
+        diagnostic.contains(&format!("adoption {}", adoption.id)),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("reconcile --dry-run"), "{diagnostic}");
+    assert!(
+        diagnostic.contains(&format!("release {}", adoption.id)),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("missing does not prove obsolete"));
+    let child = moved.join("child");
+    fs::create_dir(&child).unwrap();
+    assert!(
+        store
+            .adopt_external_target(&child, std::slice::from_ref(&root))
+            .is_err()
+    );
+    target_release(
+        &config,
+        std::path::Path::new(&adoption.id.to_string()),
+        false,
+    )
+    .unwrap();
+    assert!(Store::read_adoptions(&(&config).into()).unwrap().is_empty());
+    assert_eq!(fs::read(moved.join("keep")).unwrap(), b"payload");
+    store
+        .adopt_external_target(&unrelated, std::slice::from_ref(&root))
+        .unwrap();
+    store
+        .adopt_external_target(&moved, std::slice::from_ref(&root))
+        .unwrap();
+    assert!(
+        store
+            .adopt_external_target(&child, std::slice::from_ref(&root))
+            .is_err()
+    );
+}

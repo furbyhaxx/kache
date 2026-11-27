@@ -7138,11 +7138,112 @@ fn adoption_for_target_path(
     )
 }
 
+#[derive(serde::Serialize)]
+struct AdoptionReconciliation {
+    #[serde(flatten)]
+    adoption: AdoptionRow,
+    status: &'static str,
+    reason: String,
+    verified_path: Option<std::path::PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_adoption_path(
+    adoption: &kache_store::ExternalTargetAdoption,
+    path: &std::path::Path,
+) -> Result<bool> {
+    let file = pin_target_directory(path)?;
+    let identity = kache_fs::handle_identity(&file)?;
+    if identity.dev != adoption.identity.device || identity.ino != adoption.identity.inode {
+        return Ok(false);
+    }
+    let matches = kache_fs::export_file_handle(&file)?.handle == adoption.handle;
+    let reopened = pin_target_directory(path)?;
+    let current = kache_fs::handle_identity(&reopened)?;
+    anyhow::ensure!(current == identity, "path changed during inspection");
+    Ok(matches && kache_fs::export_file_handle(&reopened)?.handle == adoption.handle)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn inspect_adoption_path(
+    _: &kache_store::ExternalTargetAdoption,
+    _: &std::path::Path,
+) -> Result<bool> {
+    anyhow::bail!("identity inspection requires Linux file handles")
+}
+
+fn reconcile_adoptions(
+    config: &Config,
+    candidates: &[std::path::PathBuf],
+) -> Result<Vec<AdoptionReconciliation>> {
+    Store::read_adoptions(&config.into())?.iter().map(|adoption| {
+        let (mut status, mut reason, mut verified_path) = match inspect_adoption_path(adoption, &adoption.backing_path) {
+            Ok(true) => ("verified", "recorded path matches durable identity".to_owned(), Some(adoption.backing_path.clone())),
+            Ok(false) => ("replaced", "recorded path names a different identity; original may still exist elsewhere".to_owned(), None),
+            Err(error) => {
+                let missing = error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                (if missing { "missing" } else { "unknown" }, format!("{error:#}; not proof that consent is obsolete"), None)
+            }
+        };
+        for candidate in candidates {
+            match inspect_adoption_path(adoption, candidate) {
+                Ok(true) if status != "verified" => {
+                    status = "moved";
+                    reason = "durable identity verified at candidate; recorded path and consent unchanged".to_owned();
+                    verified_path = Some(candidate.clone());
+                    break;
+                }
+                Err(error) => reason.push_str(&format!("; candidate {}: {error:#}", candidate.display())),
+                _ => {}
+            }
+        }
+        Ok(AdoptionReconciliation { adoption: adoption.into(), status, reason, verified_path })
+    }).collect()
+}
+
+/// Report point-in-time adoption identities without changing inventory or consent.
+pub fn target_reconcile(
+    config: &Config,
+    candidates: &[std::path::PathBuf],
+    json: bool,
+) -> Result<()> {
+    let rows = reconcile_adoptions(config, candidates).map_err(target_command_error)?;
+    if json {
+        #[derive(serde::Serialize)]
+        struct Body {
+            adoptions: Vec<AdoptionReconciliation>,
+        }
+        crate::machine::emit("targets-reconcile", Body { adoptions: rows }, Vec::new())
+    } else {
+        if rows.is_empty() {
+            println!("No external target adoptions.");
+        }
+        for row in rows {
+            println!(
+                "#{} {}: {} — {}",
+                row.adoption.id,
+                row.status,
+                terminal_safe_text(&row.adoption.backing_path),
+                terminal_safe_text(&row.reason)
+            );
+            if let Some(path) = row.verified_path {
+                println!(
+                    "  verified identity: {}",
+                    terminal_safe_text(&path.display().to_string())
+                );
+            }
+        }
+        println!(
+            "Preview only; consent unchanged. Missing is not obsolete. Review moved paths, mounts/bind aliases and consumers; only for positively obsolete consent run `kache targets release ID`. No files are deleted by release."
+        );
+        Ok(())
+    }
+}
+
 /// List external target consent records, whose recorded paths are only hints.
 pub fn target_adoptions(config: &Config, json: bool) -> Result<()> {
-    let adoptions = Store::open(config)
-        .and_then(|store| store.list_adoptions().map_err(Into::into))
-        .map_err(target_command_error)?;
+    let adoptions = Store::read_adoptions(&config.into())
+        .map_err(|error| target_command_error(error.into()))?;
     if json {
         #[derive(serde::Serialize)]
         struct Body {

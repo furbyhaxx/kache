@@ -1,8 +1,8 @@
 mod tests {
     use super::*;
     use std::{
-        io::{BufRead, BufReader},
-        os::unix::fs::{PermissionsExt, symlink},
+        io::{BufRead, BufReader, Read},
+        os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
         process::{Command, Stdio},
     };
 
@@ -43,7 +43,7 @@ mod tests {
             fs::read_to_string(f.target.join("debug/payload")).unwrap(),
             "keep intact"
         );
-        assert_eq!(fs::read_to_string(f.fingerprint()).unwrap(), "fingerprint");
+        assert_eq!(f.fingerprint_contents(), "fingerprint");
         assert_eq!(entries(&f.target).unwrap().len(), 1);
         drop(held.borrow_mut().take());
         assert!(f.reap().unwrap().is_some());
@@ -107,7 +107,7 @@ mod tests {
         }
         f.state = State::new();
         assert_eq!(f.reap().unwrap(), None);
-        assert_eq!(fs::read_to_string(f.fingerprint()).unwrap(), "fingerprint");
+        assert_eq!(f.fingerprint_contents(), "fingerprint");
         assert_eq!(
             fs::read_to_string(f.target.join("Cargo.toml")).unwrap(),
             "original root file"
@@ -297,6 +297,24 @@ mod tests {
         fn fingerprint(&self) -> PathBuf {
             self.target
                 .join("debug/build/serde/0123456789abcdef/fingerprint/lib-serde")
+        }
+
+        fn fingerprint_contents(&self) -> String {
+            // Inspect rollback without simulating a Cargo freshness read.
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOATIME)
+                .open(self.fingerprint())
+                .unwrap();
+            let before = file.metadata().unwrap();
+            let mut contents = String::new();
+            file.read_to_string(&mut contents).unwrap();
+            let after = file.metadata().unwrap();
+            assert_eq!(
+                (before.atime(), before.atime_nsec()),
+                (after.atime(), after.atime_nsec())
+            );
+            contents
         }
 
         fn rediscover(&self, target: &Path) {
@@ -611,17 +629,33 @@ mod tests {
         if isolated("malformed_usage_does_not_shelter_payload") {
             return;
         }
-        let mut f = Fixture::new(true);
-        let usage = f.target.join(".usage");
-        fs::create_dir_all(usage.join("payload/nested")).unwrap();
-        fs::write(usage.join("a".repeat(64)), "not a backlink").unwrap();
-        fs::write(usage.join("payload/nested/artifact"), "disposable").unwrap();
-        symlink(&f.workspace, usage.join("b".repeat(64))).unwrap();
-        assert_eq!(f.reap().unwrap(), None);
-        std::thread::sleep(Duration::from_millis(1200));
-        assert!(f.reap().unwrap().unwrap() > 0);
-        assert!(entries(&f.target).unwrap().is_empty());
-        assert!(f.workspace.is_dir());
+        for kind in ["regular", "directory", "uppercase", "short", "overflow"] {
+            let mut f = Fixture::new(true);
+            let usage = f.target.join(".usage");
+            fs::create_dir(&usage).unwrap();
+            match kind {
+                "regular" => fs::write(usage.join("a".repeat(64)), "not a backlink").unwrap(),
+                "directory" => {
+                    let payload = usage.join("a".repeat(64));
+                    fs::create_dir(&payload).unwrap();
+                    fs::write(payload.join("artifact"), "disposable").unwrap();
+                }
+                "uppercase" => symlink(&f.workspace, usage.join("A".repeat(64))).unwrap(),
+                "short" => symlink(&f.workspace, usage.join("a".repeat(63))).unwrap(),
+                "overflow" => {
+                    for index in 0..4097 {
+                        symlink(&f.workspace, usage.join(format!("{index:064x}"))).unwrap();
+                    }
+                }
+                _ => unreachable!(),
+            }
+            symlink(&f.workspace, usage.join("b".repeat(64))).unwrap();
+            assert_eq!(f.reap().unwrap(), None, "{kind}");
+            std::thread::sleep(Duration::from_millis(1200));
+            assert!(f.reap().unwrap().unwrap() > 0, "{kind}");
+            assert!(entries(&f.target).unwrap().is_empty(), "{kind}");
+            assert!(f.workspace.is_dir(), "{kind}");
+        }
     }
 
     #[test]

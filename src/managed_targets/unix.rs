@@ -454,6 +454,17 @@ pub(crate) fn plan_with_intents(
     checked_path(&top, true)?;
     checked_path(&common, true)?;
     let mut namespace = PathBuf::from(owner).join(repo);
+    let workspace_suffix = workspace.strip_prefix(&top)?.to_owned();
+    if !workspace_suffix.as_os_str().is_empty() {
+        // Git branch components accepted here cannot contain '+'.
+        namespace.push("+workspaces");
+        namespace.push(
+            blake3::hash(workspace_suffix.as_os_str().as_encoded_bytes())
+                .to_hex()
+                .as_str(),
+        );
+    }
+    let branch_start = namespace.components().count();
     for part in branch.split('/') {
         namespace.push(component(part)?);
     }
@@ -462,7 +473,7 @@ pub(crate) fn plan_with_intents(
         worktree: ObjectId::read(&top)?,
         common: ObjectId::read(&common)?,
         path: workspace.clone(),
-        workspace_suffix: workspace.strip_prefix(&top)?.into(),
+        workspace_suffix,
         provenance,
         namespace,
         backing_identity: None,
@@ -569,9 +580,7 @@ pub(crate) fn plan_with_intents(
             || self_linked,
         "unregistered backing namespace"
     );
-    // Unregistered branch directories (depth >= 3 under <owner>/<repo>/) may contain an older
-    // slash-branch payload or foreign provenance; container dirs (<owner>, <owner>/<repo>) only
-    // require mount-device consistency.
+    // An unregistered branch prefix could hold an older branch's build payload.
     let mut parent = policy.target_root();
     for (idx, part) in consumer.namespace.components().enumerate() {
         parent.push(part);
@@ -580,7 +589,7 @@ pub(crate) fn plan_with_intents(
                 ObjectId::read(&parent)?.device == mount.device,
                 "nested mount in backing namespace"
             );
-            if idx >= 2 {
+            if idx >= branch_start {
                 let rel = parent.strip_prefix(policy.target_root()).unwrap();
                 let known_consumer = consumers.iter().any(|c| c.namespace.starts_with(rel));
                 let known_intent = intents

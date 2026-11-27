@@ -103,6 +103,44 @@ impl Fixture {
 }
 
 #[test]
+fn independent_nested_workspaces_do_not_collide_with_the_branch_target() {
+    let f = Fixture::new();
+    f.init();
+    let root = f.ready();
+    fs::create_dir_all(&root.backing).unwrap();
+    let mut backings = vec![root.backing.clone()];
+    let mut consumers = vec![root.consumer];
+    for name in ["chat", "cli"] {
+        let workspace = f.repo().join("examples").join(name);
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/lib.rs"), "").unwrap();
+        fs::copy(f.repo().join("Cargo.toml"), workspace.join("Cargo.toml")).unwrap();
+        fs::create_dir(workspace.join("target")).unwrap();
+        let Decision::Ready(p) = plan(
+            &f.policy,
+            &workspace,
+            Path::new(env!("CARGO")),
+            &f.root.path().join("cargo-home"),
+            &f.env,
+            Operation::Absorb,
+            &consumers,
+        )
+        .unwrap() else {
+            panic!("expected absorb plan");
+        };
+        assert!(p.backing.ends_with("feat/app"));
+        assert!(
+            backings
+                .iter()
+                .all(|b| !p.backing.starts_with(b) && !b.starts_with(&p.backing))
+        );
+        fs::create_dir_all(&p.backing).unwrap();
+        backings.push(p.backing);
+        consumers.push(p.consumer);
+    }
+}
+
+#[test]
 fn identity_survives_rename_and_planning_is_read_only() {
     let f = Fixture::new();
     let p = f.ready();
@@ -420,20 +458,19 @@ fn real_nested_workspaces_and_registered_worktrees() {
     )
     .unwrap();
     fs::write(nested.join("src/lib.rs"), "").unwrap();
-    assert!(
-        plan(
-            &f.policy,
-            &nested,
-            Path::new(env!("CARGO")),
-            &f.root.path().join("cargo-home"),
-            &f.env,
-            Operation::Provision,
-            std::slice::from_ref(&p.consumer)
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("incompatible")
-    );
+    let Decision::Ready(nested_plan) = plan(
+        &f.policy,
+        &nested,
+        Path::new(env!("CARGO")),
+        &f.root.path().join("cargo-home"),
+        &f.env,
+        Operation::Provision,
+        std::slice::from_ref(&p.consumer),
+    )
+    .unwrap() else {
+        panic!("expected nested workspace plan");
+    };
+    assert_ne!(nested_plan.backing, p.backing);
     let worktree = f.root.path().join("linked");
     f.git(&[
         "worktree",

@@ -1,7 +1,7 @@
 //! Private, bounded inventory and pending transaction intents; no deletion consent.
 use super::unix::{Consumer, ObjectId, Plan, checked_path, verify_mount};
 use crate::config::managed_storage::ManagedStorage;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -63,10 +63,18 @@ impl Registry {
             "registry must be outside the build filesystem/quota"
         );
         #[cfg(target_os = "linux")]
-        if let Some(fsid) = super::unix::btrfs_fsid(&policy.mount)? {
+        if let Some(fsid) = super::unix::btrfs_fsid(&policy.mount)?
+            && super::unix::btrfs_fsid(existing)? == Some(fsid)
+        {
+            let build_root = super::unix::mountinfo_fsroot(&policy.mount)?
+                .context("could not resolve build Btrfs subvolume root")?;
+            let reg_root = super::unix::mountinfo_fsroot(existing)?
+                .context("could not resolve registry Btrfs subvolume root")?;
             ensure!(
-                super::unix::btrfs_fsid(existing)? != Some(fsid),
-                "registry must be outside the build Btrfs filesystem, including other subvolumes"
+                reg_root != build_root && !reg_root.starts_with(&build_root),
+                "registry must be outside the build Btrfs subvolume (build={}, registry={})",
+                build_root.display(),
+                reg_root.display()
             );
         }
 

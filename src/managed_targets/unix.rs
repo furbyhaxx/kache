@@ -103,6 +103,29 @@ pub(crate) fn btrfs_fsid(path: &Path) -> Result<Option<[u8; 16]>> {
     Ok(Some(fsid))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn mountinfo_fsroot(path: &Path) -> Result<Option<PathBuf>> {
+    let text = fs::read_to_string("/proc/self/mountinfo")?;
+    let mut best: Option<(usize, PathBuf)> = None;
+    for line in text.lines() {
+        let Some((left, _right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let fields: Vec<_> = left.split_whitespace().collect();
+        if fields.len() < 6 {
+            continue;
+        }
+        let mount_point = Path::new(fields[4]);
+        if path.starts_with(mount_point) {
+            let len = fields[4].len();
+            if best.as_ref().is_none_or(|(best_len, _)| len >= *best_len) {
+                best = Some((len, PathBuf::from(fields[3])));
+            }
+        }
+    }
+    Ok(best.map(|(_, fsroot)| fsroot))
+}
+
 pub(crate) fn verify_mount(policy: &ManagedStorage) -> Result<ObjectId> {
     policy.validate()?;
     checked_path(&policy.mount, false)?;

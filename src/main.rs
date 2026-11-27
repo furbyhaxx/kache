@@ -607,6 +607,18 @@ impl BenchPhase {
 
 #[derive(Subcommand)]
 enum TargetCommands {
+    /// Provision or verify a managed target link for a Cargo workspace
+    Provision {
+        /// Workspace directory (defaults to current working directory)
+        #[arg(value_name = "PATH")]
+        path: Option<PathBuf>,
+        /// Preview the planned target link without mutating storage or inventory
+        #[arg(long)]
+        dry_run: bool,
+        /// Mark this consumer as an explicitly ephemeral agent worktree
+        #[arg(long)]
+        ephemeral: bool,
+    },
     /// Consent to future cleanup of an external target's entire backing directory
     Adopt {
         /// Workspace, target symlink, or backing directory
@@ -1275,6 +1287,14 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
             cli::clean(&config, dry_run, yes, json, scope)
         }
         Some(Commands::Targets { command: None }) => cli::targets(&config, json),
+        Some(Commands::Targets {
+            command:
+                Some(TargetCommands::Provision {
+                    path,
+                    dry_run,
+                    ephemeral,
+                }),
+        }) => managed_targets::cli::provision(&config, path.as_deref(), dry_run, ephemeral, json),
         Some(Commands::Targets {
             command: Some(TargetCommands::Adopt { path, yes }),
         }) => cli::target_adopt(&config, &path, yes, json),

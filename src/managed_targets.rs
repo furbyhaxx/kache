@@ -6,6 +6,7 @@
 
 #![allow(dead_code)] // Transaction and CLI integration are separate delivery slices.
 
+pub(crate) mod cli;
 #[cfg(unix)]
 pub(crate) mod directory;
 #[cfg(unix)]

@@ -2861,6 +2861,7 @@ fn probe_memos_live_under_the_configured_cache_dir() {
 #[test]
 fn test_file_config_roundtrip() {
     let config = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -3010,6 +3011,7 @@ fn test_file_config_roundtrip() {
 #[test]
 fn test_file_config_empty_remote_omitted() {
     let config = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -4317,6 +4319,7 @@ fn test_load_and_save_raw_file_config_use_resolved_path() {
     let _env_guard = set_kache_config_for_test(&config_path);
 
     let config = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -4448,6 +4451,7 @@ fn test_save_and_load_file_config() {
     let config_path = dir.path().join("kache/config.toml");
 
     let config = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -4730,6 +4734,7 @@ fn local_only_via_file_suppresses_remote_and_planner() {
     let _env_guard = set_kache_config_for_test(&config_path);
 
     let file = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -4848,6 +4853,7 @@ fn local_only_env_wins_over_file() {
     let _env_guard = set_kache_config_for_test(&config_path);
 
     let file = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -4893,6 +4899,7 @@ fn storage_layout_advice_defaults_on_and_file_false_disables() {
     );
 
     let file = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -4921,6 +4928,7 @@ fn storage_layout_advice_env_wins_over_file() {
     let _env_guard = set_kache_config_for_test(&config_path);
 
     let file = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -4969,6 +4977,7 @@ fn scheduler_defaults_on_and_file_false_disables() {
     );
 
     let file = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -4993,6 +5002,7 @@ fn scheduler_env_wins_over_file() {
     let _env_guard = set_kache_config_for_test(&config_path);
 
     let file = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -5011,6 +5021,7 @@ fn scheduler_env_wins_over_file() {
     drop(_on);
 
     let file_on = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -5066,6 +5077,7 @@ fn test_lease_comes_from_the_environment_even_with_ignore_env() {
 #[test]
 fn test_remote_file_config_with_profile() {
     let config = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -5116,6 +5128,7 @@ fn test_load_remote_config_from_file_fields() {
     }
 
     let file = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -5148,6 +5161,7 @@ fn test_load_remote_config_from_file_fields() {
 
     // No bucket anywhere -> None.
     let empty = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -5169,6 +5183,7 @@ fn filesystem_remote_loads_without_a_bucket_and_defaults_atomic_dir() {
     let _guard = config_path_lock();
     let root = tempfile::tempdir().unwrap();
     let file = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -5201,6 +5216,7 @@ fn filesystem_remote_ignores_legacy_s3_environment_overrides() {
     let _prefix = set_env_var_for_test("KACHE_S3_PREFIX", "ambient-prefix");
     let root = tempfile::tempdir().unwrap();
     let file = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -5252,6 +5268,7 @@ fn filesystem_remote_rejects_a_windows_drive_prefix() {
 fn legacy_remote_without_type_still_infers_s3() {
     let _guard = config_path_lock();
     let file = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -5419,6 +5436,7 @@ fn filesystem_remote_with_an_empty_prefix_resolves() {
     let _isolated = isolate_s3_env();
     let dir = tempfile::tempdir().unwrap();
     let file = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -5442,6 +5460,7 @@ fn filesystem_remote_with_an_empty_prefix_resolves() {
 #[test]
 fn filesystem_remote_rejects_mixed_s3_fields() {
     let file = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -5471,6 +5490,7 @@ fn test_load_planner_config_from_file() {
     let _env_guard = set_kache_config_for_test(&config_path);
 
     let config = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -5501,6 +5521,7 @@ fn test_load_planner_config_env_overrides_file() {
     let _env_guard = set_kache_config_for_test(&config_path);
 
     let config = FileConfig {
+        managed_storage: None,
         cc: None,
         paths: None,
         workspace: None,

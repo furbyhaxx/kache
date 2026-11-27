@@ -12,6 +12,45 @@ Kache resolves settings in this order:
 
 Some settings exist only as environment variables, among them `KACHE_DISABLED`, `KACHE_CONFIG`, `KACHE_HOST_CONFIG`, `KACHE_SOCKET_PATH`, `KACHE_TRUST_DOMAIN`, the logging and progress controls, and the S3 and OCI credentials. Where the tables below list one, its TOML key is `none`.
 
+### Managed storage policy schema
+
+The typed `[managed_storage]` schema is available for the managed-target integration.
+It does **not** yet provision targets, migrate payloads, or enable cleanup. Existing
+`targets adopt` consent and external-target settings remain unchanged.
+
+Managed-storage authority is loaded from the host file and the user file
+(`KACHE_CONFIG`, otherwise the XDG user config), never an automatically discovered
+repository `.kache.toml`. A user override replaces the whole policy and may narrow,
+but not broaden, host authority: mount identity cannot change, repository roots
+must remain within host roots, and disabled cleanup triggers cannot be enabled.
+Invalid policies are errors, not permission to use defaults.
+
+```toml
+[managed_storage]
+enabled = false
+mount = "/mnt/cache"
+repository_roots = ["/mnt/Projects"]
+
+[managed_storage.identity]
+backend = "btrfs"
+uuid = "ffae4d25-21fb-4c03-a829-d521b159cf88"
+subvolume = "/@build"
+
+[managed_storage.consent]
+policy = "retain"
+```
+
+Replace the example UUID with the actual filesystem identity. `mount` and source
+roots must be absolute, contain no parent traversal, and not overlap. Backings
+use the fixed singular namespace `<mount>/target`; the namespace is not configurable.
+The generic backend uses `backend = "generic"` and an explicit integer `device`
+instead of `uuid` and `subvolume`.
+
+Consent is explicit: `retain` grants no reclamation authority; `verified-idle`
+requires both `lifecycle` and `pressure` booleans. These declarations apply only to
+new managed registrations, not existing external adoptions. Schema validation is
+not runtime mount verification or proof that a target is idle.
+
 ## Config file
 
 Open the editor:

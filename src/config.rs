@@ -171,6 +171,9 @@ pub(crate) fn default_recovery_floor(in_ci: bool) -> u64 {
     if in_ci { 0 } else { DEFAULT_RECOVERY_FLOOR }
 }
 
+pub mod managed_storage;
+pub use managed_storage::ManagedStorage;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub cache_dir: PathBuf,
@@ -908,6 +911,8 @@ fn resolve_remote_prefix(configured: &str) -> Result<String> {
 
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
 pub(crate) struct FileConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) managed_storage: Option<ManagedStorage>,
     pub(crate) cache: Option<CacheFileConfig>,
     pub(crate) cc: Option<CcFileConfig>,
     pub(crate) paths: Option<PathsFileConfig>,
@@ -1737,6 +1742,11 @@ fn target_reap_settings(file_config: &Result<FileConfig>) -> Result<TargetReapSe
 }
 
 impl Config {
+    /// Load managed storage authority from host/user files, excluding repository settings.
+    pub fn managed_storage() -> Result<Option<ManagedStorage>> {
+        managed_storage::load()
+    }
+
     pub fn load() -> Result<Self> {
         Self::load_with_provenance().map(|(config, _)| config)
     }

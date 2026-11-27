@@ -1526,6 +1526,7 @@ mod tests {
     #[test]
     fn test_build_fields_preserves_values() {
         let config = FileConfig {
+            managed_storage: None,
             cc: None,
             paths: None,
             workspace: None,
@@ -2143,6 +2144,7 @@ mod tests {
     #[test]
     fn test_fields_to_file_config_roundtrip() {
         let original = FileConfig {
+            managed_storage: None,
             cc: None,
             paths: Some(PathsFileConfig {
                 base_dirs: Some(vec!["/snap".to_string(), "/var/lib/flatpak".to_string()]),

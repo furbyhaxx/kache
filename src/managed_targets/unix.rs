@@ -223,6 +223,14 @@ pub(crate) struct Consumer {
     pub provenance: String,
     pub namespace: PathBuf,
     pub backing_identity: Option<ObjectId>,
+    #[serde(default)]
+    pub adoption_id: Option<i64>,
+    #[serde(default)]
+    pub ephemeral: bool,
+    #[serde(default)]
+    pub last_seen_unix: Option<u64>,
+    #[serde(default)]
+    pub orphaned_since_unix: Option<u64>,
 }
 impl Consumer {
     pub fn key(&self) -> String {
@@ -257,6 +265,8 @@ pub(crate) struct Plan {
     pub backing: PathBuf,
     pub mount: ObjectId,
     pub source_identity: Option<ObjectId>,
+    #[serde(default)]
+    pub existing_link: Option<PathBuf>,
 }
 
 /// Caller supplies a captured environment and Cargo executable, not a shell command.
@@ -269,6 +279,28 @@ pub(crate) fn plan(
     env: &BTreeMap<OsString, OsString>,
     operation: Operation,
     consumers: &[Consumer],
+) -> Result<Decision> {
+    plan_with_intents(
+        policy,
+        cwd,
+        cargo,
+        cargo_home,
+        env,
+        operation,
+        consumers,
+        &[],
+    )
+}
+
+pub(crate) fn plan_with_intents(
+    policy: &ManagedStorage,
+    cwd: &Path,
+    cargo: &Path,
+    cargo_home: &Path,
+    env: &BTreeMap<OsString, OsString>,
+    operation: Operation,
+    consumers: &[Consumer],
+    intents: &[Plan],
 ) -> Result<Decision> {
     policy.validate()?;
     if !policy.enabled {
@@ -412,7 +444,12 @@ pub(crate) fn plan(
         provenance,
         namespace,
         backing_identity: None,
+        adoption_id: None,
+        ephemeral: false,
+        last_seen_unix: None,
+        orphaned_since_unix: None,
     };
+    let self_key = consumer.key();
     for other in consumers {
         let a = &consumer.namespace;
         let b = &other.namespace;
@@ -432,15 +469,44 @@ pub(crate) fn plan(
     }
     let mount = verify_mount(policy)?;
     let source = workspace.join("target");
-    checked_path(&source, true)?;
-    ensure!(
-        operation != Operation::Absorb || source.is_dir(),
-        "absorb requires an existing target directory"
-    );
-    ensure!(
-        operation != Operation::Provision || !source.exists(),
-        "existing target requires absorb"
-    );
+    let (source_identity, existing_link) = match fs::symlink_metadata(&source) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            ensure!(
+                operation == Operation::Provision,
+                "target is already a symlink"
+            );
+            let raw_target = fs::read_link(&source)?;
+            let resolved = if raw_target.is_absolute() {
+                raw_target
+            } else {
+                workspace.join(raw_target)
+            };
+            let normalized: PathBuf = resolved.components().collect();
+            checked_path(&normalized, true)?;
+            ensure!(
+                normalized.starts_with(policy.target_root()) && normalized != policy.target_root(),
+                "existing target symlink points outside managed target root"
+            );
+            (None, Some(normalized))
+        }
+        Ok(meta) if meta.is_dir() => {
+            checked_path(&source, true)?;
+            ensure!(
+                operation == Operation::Absorb,
+                "existing target requires absorb"
+            );
+            (Some(ObjectId::read(&source)?), None)
+        }
+        Ok(_) => anyhow::bail!("target path is neither a directory nor a symlink"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ensure!(
+                operation == Operation::Provision,
+                "absorb requires an existing target directory"
+            );
+            (None, None)
+        }
+        Err(e) => return Err(e.into()),
+    };
     let backing = policy.target_root().join(&consumer.namespace);
     checked_path(&backing, true)?;
     ensure!(
@@ -461,14 +527,17 @@ pub(crate) fn plan(
         .iter()
         .filter(|c| c.namespace == consumer.namespace)
         .collect();
+    let matching_intent = intents.iter().any(|intent| {
+        intent.consumer.key() == self_key && intent.consumer.namespace == consumer.namespace
+    });
     ensure!(
-        matching
-            .iter()
-            .all(|c| c.backing_identity == consumer.backing_identity),
+        matching.iter().all(
+            |c| c.backing_identity.is_none() || c.backing_identity == consumer.backing_identity
+        ),
         "backing identity changed"
     );
     ensure!(
-        consumer.backing_identity.is_none() || !matching.is_empty(),
+        consumer.backing_identity.is_none() || !matching.is_empty() || matching_intent,
         "unregistered backing namespace"
     );
     // Unregistered directories may contain an older slash-branch payload or foreign provenance.
@@ -480,10 +549,13 @@ pub(crate) fn plan(
                 ObjectId::read(&parent)?.device == mount.device,
                 "nested mount in backing namespace"
             );
+            let rel = parent.strip_prefix(policy.target_root()).unwrap();
+            let known_consumer = consumers.iter().any(|c| c.namespace.starts_with(rel));
+            let known_intent = intents
+                .iter()
+                .any(|i| i.consumer.namespace.starts_with(rel));
             ensure!(
-                consumers.iter().any(|c| c
-                    .namespace
-                    .starts_with(parent.strip_prefix(policy.target_root()).unwrap())),
+                known_consumer || known_intent,
                 "unregistered backing namespace"
             );
         }
@@ -497,11 +569,8 @@ pub(crate) fn plan(
     Ok(Decision::Ready(Box::new(Plan {
         operation,
         consumer,
-        source_identity: source
-            .exists()
-            .then(|| ObjectId::read(&source))
-            .transpose()?,
-
+        source_identity,
+        existing_link,
         source,
         backing,
         mount,

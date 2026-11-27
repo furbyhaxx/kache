@@ -178,6 +178,64 @@ impl Directory {
         backing.verify()?;
         Ok(())
     }
+
+    /// Atomically replace an existing symlink with a symlink to `backing`.
+    /// Refuses if `entry` is not currently a symlink (never overwrites a real directory).
+    pub fn replace_link(&self, entry: &std::ffi::OsStr, backing: &Directory) -> Result<()> {
+        self.verify()?;
+        self.check(true, None)?;
+        backing.verify()?;
+        backing.check(true, None)?;
+        let entry_name = name(entry)?;
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                self.file.as_raw_fd(),
+                entry_name.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error()).context("inspecting existing target link");
+        }
+        ensure!(
+            (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK,
+            "refusing to replace non-symlink target entry"
+        );
+        let temp_str = format!(".kache-target-tmp-{}", std::process::id());
+        let temp_name = name(temp_str.as_ref())?;
+        let destination = CString::new(backing.path.as_os_str().as_bytes())?;
+        let _ = unsafe { libc::unlinkat(self.file.as_raw_fd(), temp_name.as_ptr(), 0) };
+        let created = unsafe {
+            libc::symlinkat(
+                destination.as_ptr(),
+                self.file.as_raw_fd(),
+                temp_name.as_ptr(),
+            )
+        };
+        if created < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("creating replacement target link");
+        }
+        let renamed = unsafe {
+            libc::renameat(
+                self.file.as_raw_fd(),
+                temp_name.as_ptr(),
+                self.file.as_raw_fd(),
+                entry_name.as_ptr(),
+            )
+        };
+        if renamed < 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = unsafe { libc::unlinkat(self.file.as_raw_fd(), temp_name.as_ptr(), 0) };
+            return Err(err).context("replacing target link");
+        }
+        self.file.sync_all()?;
+        self.verify()?;
+        backing.verify()?;
+        Ok(())
+    }
     /// Maintain the non-authoritative `.usage/<64-hex>` compatibility backlink.
     pub fn publish_usage_projection(
         &self,

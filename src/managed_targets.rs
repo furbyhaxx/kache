@@ -13,4 +13,6 @@ pub(crate) mod registry;
 #[cfg(all(test, unix))]
 mod tests;
 #[cfg(unix)]
+pub(crate) mod transaction;
+#[cfg(unix)]
 pub(crate) mod unix;

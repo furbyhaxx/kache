@@ -12,6 +12,8 @@ pub(crate) mod cli;
 #[cfg(unix)]
 pub(crate) mod directory;
 #[cfg(unix)]
+pub(crate) mod reconcile;
+#[cfg(unix)]
 pub(crate) mod registry;
 #[cfg(all(test, unix))]
 mod tests;

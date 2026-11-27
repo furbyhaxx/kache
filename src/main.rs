@@ -648,8 +648,19 @@ enum TargetCommands {
     },
     /// List external target consent records
     Adoptions,
+    /// Show managed target lifecycle status, consumers, adoption state, and eligibility
+    Status {
+        /// Apply consumer reconciliation updates and prune stale `.usage` backlinks
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Preview eligible managed and external targets for cleanup without mutating metadata
+    Reap {
+        /// Preview eligible targets without deleting payload or updating observation timestamps
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Report adoption identities without changing consent or inventory
-    #[command(visible_alias = "status")]
     Reconcile {
         /// Explicit preview (reconciliation is always read-only)
         #[arg(long)]
@@ -1319,6 +1330,12 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
         Some(Commands::Targets {
             command: Some(TargetCommands::Adoptions),
         }) => cli::target_adoptions(&config, json),
+        Some(Commands::Targets {
+            command: Some(TargetCommands::Status { apply }),
+        }) => managed_targets::cli::status(&config, apply, json),
+        Some(Commands::Targets {
+            command: Some(TargetCommands::Reap { dry_run }),
+        }) => managed_targets::cli::reap_preview(&config, dry_run, json),
         Some(Commands::Targets {
             command:
                 Some(TargetCommands::Reconcile {

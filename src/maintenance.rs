@@ -110,6 +110,8 @@ pub(crate) fn run(config: &Config, trigger: Trigger<'_>) {
         let cleaned = crate::target_cleanup::run(config, trigger);
         (heal, compact, discovered, cleaned)
     });
+    #[cfg(unix)]
+    crate::managed_targets::reconcile::periodic_tick();
     let reaped = crate::external_reaper::run(config, trigger);
     if let Some((heal, compact, discovered, cleaned)) = shared
         && gap_still_free(

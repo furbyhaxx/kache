@@ -255,6 +255,143 @@ mod unix_cli {
         );
         Ok(())
     }
+
+    pub(super) fn status(config: &Config, apply: bool, json: bool) -> Result<()> {
+        use crate::managed_targets::reconcile::{LifecyclePolicy, reconcile as run_reconcile};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let policy = Config::managed_storage()?
+            .context("managed-storage is not configured in host or user config")?;
+        let env = captured_env();
+        let registry = Registry::open_xdg(&env, &policy)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let report = run_reconcile(
+            &policy,
+            &registry,
+            LifecyclePolicy::default(),
+            &env,
+            now,
+            !apply,
+        )?;
+        let adoptions = Store::read_adoptions(&config.into())
+            .map(|a| a.len())
+            .unwrap_or(0);
+
+        if json {
+            #[derive(serde::Serialize)]
+            struct Body<'a> {
+                report: &'a crate::managed_targets::reconcile::ReconcileReport,
+                external_adoptions: usize,
+            }
+            crate::machine::emit(
+                "targets-status",
+                Body {
+                    report: &report,
+                    external_adoptions: adoptions,
+                },
+                Vec::new(),
+            )?;
+        } else {
+            println!(
+                "Managed targets: backings={} consumers={} pending-intents={} external-adoptions={}",
+                report.backings.len(),
+                report.consumers.len(),
+                report.pending_intents,
+                adoptions
+            );
+            for b in &report.backings {
+                let adopt_label = match b.adoption_id {
+                    Some(id) => format!("#{id}"),
+                    None => "none".into(),
+                };
+                println!(
+                    "  {} [class={:?}, adopt={}, live={}, gone={}, unknown={}, eligible={}] — {}",
+                    b.backing.display(),
+                    b.class,
+                    adopt_label,
+                    b.live_consumers,
+                    b.removed_consumers,
+                    b.unknown_consumers,
+                    b.eligible_for_reap,
+                    b.reason
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn reap_preview(config: &Config, dry_run: bool, json: bool) -> Result<()> {
+        use crate::managed_targets::reconcile::{LifecyclePolicy, reconcile as run_reconcile};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        ensure!(
+            dry_run,
+            "interactive reaping is handled by the per-user daemon under verified-idle leases; pass --dry-run to preview eligible targets"
+        );
+        let policy = Config::managed_storage()?
+            .context("managed-storage is not configured in host or user config")?;
+        let env = captured_env();
+        let registry = Registry::open_xdg(&env, &policy)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let report = run_reconcile(
+            &policy,
+            &registry,
+            LifecyclePolicy::default(),
+            &env,
+            now,
+            true,
+        )?;
+        let eligible: Vec<_> = report
+            .backings
+            .iter()
+            .filter(|b| b.eligible_for_reap)
+            .cloned()
+            .collect();
+        let external_adoptions = Store::read_adoptions(&config.into()).unwrap_or_default();
+
+        if json {
+            #[derive(serde::Serialize)]
+            struct Body {
+                dry_run: bool,
+                eligible_managed: Vec<crate::managed_targets::reconcile::BackingLifecycle>,
+                retained_managed: Vec<crate::managed_targets::reconcile::BackingLifecycle>,
+                external_adoption_count: usize,
+            }
+            let retained = report
+                .backings
+                .into_iter()
+                .filter(|b| !b.eligible_for_reap)
+                .collect();
+            crate::machine::emit(
+                "targets-reap",
+                Body {
+                    dry_run: true,
+                    eligible_managed: eligible,
+                    retained_managed: retained,
+                    external_adoption_count: external_adoptions.len(),
+                },
+                Vec::new(),
+            )?;
+        } else {
+            println!(
+                "Reap preview (dry-run): eligible-managed={} total-managed={} external-adoptions={}",
+                eligible.len(),
+                report.backings.len(),
+                external_adoptions.len()
+            );
+            for b in &report.backings {
+                let tag = if b.eligible_for_reap { "REAP" } else { "KEEP" };
+                println!("  [{tag}] {} — {}", b.backing.display(), b.reason);
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn provision(
@@ -290,5 +427,29 @@ pub(crate) fn absorb(
     {
         let _ = (config, path, dry_run, yes, json);
         anyhow::bail!("managed target absorption is only supported on Unix");
+    }
+}
+
+pub(crate) fn status(config: &Config, apply: bool, json: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        unix_cli::status(config, apply, json)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (config, apply, json);
+        anyhow::bail!("managed target status is only supported on Unix");
+    }
+}
+
+pub(crate) fn reap_preview(config: &Config, dry_run: bool, json: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        unix_cli::reap_preview(config, dry_run, json)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (config, dry_run, json);
+        anyhow::bail!("managed target reap preview is only supported on Unix");
     }
 }

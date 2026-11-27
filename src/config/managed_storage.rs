@@ -10,8 +10,10 @@ use std::path::{Component, Path, PathBuf};
 pub struct ManagedStorage {
     /// Administrative opt-out, independent of configured cleanup consent.
     pub enabled: bool,
-    /// Existing filesystem boundary containing the singular `target` namespace.
+    /// Existing filesystem boundary containing the configured target directory.
     pub mount: PathBuf,
+    /// Explicit single directory name beneath the mount; no implicit namespace.
+    pub target_dir: String,
     /// Expected identity of the build filesystem.
     pub identity: ManagedMount,
     /// Source roots within which managed consumers may be registered.
@@ -54,9 +56,9 @@ pub enum ManagedConsent {
 }
 
 impl ManagedStorage {
-    /// The fixed namespace preserves the provisioner's owner/repository/branch layout.
+    /// Resolve the configured namespace beneath the filesystem boundary.
     pub fn target_root(&self) -> PathBuf {
-        self.mount.join("target")
+        self.mount.join(&self.target_dir)
     }
 
     /// Validate syntax without creating directories or consulting a live mount.
@@ -64,6 +66,14 @@ impl ManagedStorage {
         ensure!(
             absolute_normal(&self.mount),
             "managed-storage.mount must be an absolute normalized path"
+        );
+        ensure!(
+            !self.target_dir.trim().is_empty()
+                && self.target_dir != "."
+                && self.target_dir != ".."
+                && !self.target_dir.contains(['/', '\\', ':'])
+                && !self.target_dir.chars().any(char::is_control),
+            "managed-storage.target_dir must be a single directory name without separators, traversal, drive prefixes or control characters"
         );
         ensure!(
             !self.repository_roots.is_empty(),
@@ -102,6 +112,7 @@ impl ManagedStorage {
 
     fn within(&self, host: &Self) -> bool {
         self.mount == host.mount
+            && self.target_dir == host.target_dir
             && self.identity == host.identity
             && self.repository_roots.iter().all(|root| {
                 host.repository_roots
@@ -188,12 +199,62 @@ mod tests {
         ManagedStorage {
             enabled: true,
             mount: "/build".into(),
+            target_dir: "target".into(),
             identity: ManagedMount::Generic { device: 42 },
             repository_roots: vec!["/sources".into()],
             consent: ManagedConsent::VerifiedIdle {
                 lifecycle: true,
                 pressure: false,
             },
+        }
+    }
+
+    #[test]
+    fn target_directory_is_explicit_validated_and_bounded_by_host() {
+        let encoded = toml::to_string(&policy()).unwrap();
+        let mut table: toml::Table = toml::from_str(&encoded).unwrap();
+        table.remove("target_dir");
+        assert!(
+            toml::Value::Table(table.clone())
+                .try_into::<ManagedStorage>()
+                .is_err()
+        );
+        for name in ["target", "custom-build", "build_1"] {
+            table.insert("target_dir".into(), name.into());
+            let settings: ManagedStorage = toml::Value::Table(table.clone()).try_into().unwrap();
+            settings.validate().unwrap();
+            assert_eq!(settings.target_root(), Path::new("/build").join(name));
+            let resolved = resolve(None, Some(settings.clone())).unwrap().unwrap();
+            assert_eq!(resolved, settings);
+            assert_eq!(
+                toml::from_str::<ManagedStorage>(&toml::to_string(&settings).unwrap()).unwrap(),
+                settings
+            );
+            let same_host = resolve(Some(settings.clone()), Some(settings.clone())).unwrap();
+            assert_eq!(same_host, Some(settings.clone()));
+            if name != "target" {
+                assert!(resolve(Some(policy()), Some(settings)).is_err());
+            }
+        }
+        for name in [
+            "",
+            " ",
+            ".",
+            "..",
+            "/outside",
+            "../outside",
+            "a/b",
+            "a\\b",
+            "a/",
+            "./a",
+            "C:build",
+            "a\0b",
+            "a\nb",
+        ] {
+            table.insert("target_dir".into(), name.into());
+            let settings: ManagedStorage = toml::Value::Table(table.clone()).try_into().unwrap();
+            assert!(settings.validate().is_err(), "{name:?}");
+            assert!(resolve(None, Some(settings)).is_err(), "{name:?}");
         }
     }
 

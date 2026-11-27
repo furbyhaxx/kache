@@ -21,14 +21,15 @@ It does **not** yet provision targets, migrate payloads, or enable cleanup. Exis
 Managed-storage authority is loaded from the host file and the user file
 (`KACHE_CONFIG`, otherwise the XDG user config), never an automatically discovered
 repository `.kache.toml`. A user override replaces the whole policy and may narrow,
-but not broaden, host authority: mount identity cannot change, repository roots
-must remain within host roots, and disabled cleanup triggers cannot be enabled.
-Invalid policies are errors, not permission to use defaults.
+but not broaden, host authority: mount identity and `target_dir` cannot change,
+repository roots must remain within host roots, and disabled cleanup triggers
+cannot be enabled. Invalid policies are errors, not permission to use defaults.
 
 ```toml
 [managed_storage]
 enabled = false
 mount = "/mnt/cache"
+target_dir = "target"
 repository_roots = ["/mnt/Projects"]
 
 [managed_storage.identity]
@@ -42,7 +43,10 @@ policy = "retain"
 
 Replace the example UUID with the actual filesystem identity. `mount` and source
 roots must be absolute, contain no parent traversal, and not overlap. Backings
-use the fixed singular namespace `<mount>/target`; the namespace is not configurable.
+use `<mount>/<target_dir>`. `target_dir` is required (no default): configure the
+singular name `"target"` as above, or explicitly choose another directory name.
+It must be one non-blank directory name, not `.` or `..`, with no `/`, `\\`, `:`,
+or control characters; absolute paths, nested paths and drive prefixes are rejected.
 The generic backend uses `backend = "generic"` and an explicit integer `device`
 instead of `uuid` and `subvolume`.
 

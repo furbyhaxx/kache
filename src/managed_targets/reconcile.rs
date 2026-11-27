@@ -71,6 +71,12 @@ pub(crate) enum LifecycleClass {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LeaseInfo {
+    pub pid: u32,
+    pub what: String,
+    pub since: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BackingLifecycle {
     pub namespace: PathBuf,
     pub backing: PathBuf,
@@ -80,6 +86,7 @@ pub(crate) struct BackingLifecycle {
     pub live_consumers: usize,
     pub removed_consumers: usize,
     pub unknown_consumers: usize,
+    pub active_leases: Vec<LeaseInfo>,
     pub eligible_for_reap: bool,
     pub next_eligible_unix: Option<u64>,
     pub reason: String,
@@ -395,9 +402,34 @@ pub(crate) fn reconcile(
             (LifecycleClass::Orphaned, Some(due), ready, msg)
         };
 
+        let lease_scope = registry.lease_scope(&namespace);
+        let lease_blockers = crate::target_use::blockers_readonly(&lease_scope);
+        let active_leases: Vec<LeaseInfo> = lease_blockers
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|h| LeaseInfo {
+                pid: h.pid,
+                what: h.what.clone(),
+                since: h.since,
+            })
+            .collect();
+
         if !exists {
             eligible_for_reap = false;
             reason = "backing directory does not exist".to_string();
+        } else if lease_blockers.is_some() {
+            eligible_for_reap = false;
+            let summary = if active_leases.is_empty() {
+                "active unnamed lease".to_string()
+            } else {
+                active_leases
+                    .iter()
+                    .map(|l| format!("pid {} ({})", l.pid, l.what))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            reason = format!("retained: active lease held by {summary}");
         } else if !lifecycle_consented {
             eligible_for_reap = false;
             reason =
@@ -416,6 +448,7 @@ pub(crate) fn reconcile(
             live_consumers,
             removed_consumers,
             unknown_consumers,
+            active_leases,
             eligible_for_reap,
             next_eligible_unix,
             reason,
@@ -689,6 +722,85 @@ mod tests {
         .unwrap();
         assert_eq!(at_grace.backings[0].class, LifecycleClass::Orphaned);
         assert!(at_grace.backings[0].eligible_for_reap);
+    }
+
+    #[test]
+    fn active_run_lease_blocks_reap_even_after_worktree_removal() {
+        let f = ReconcileFixture::new();
+        let repo = f.init_repo("leased", "dev");
+        let reg = f.registry();
+        let cargo = Path::new(env!("CARGO"));
+        let cargo_home = f.root.path().join("cargo-home");
+
+        provision(
+            &f.policy,
+            &reg,
+            &repo,
+            cargo,
+            &cargo_home,
+            &f.env,
+            ProvisionOptions::default(),
+            |_, _| Ok(30),
+        )
+        .unwrap();
+        let namespace = reg
+            .read()
+            .unwrap()
+            .consumers
+            .values()
+            .next()
+            .unwrap()
+            .namespace
+            .clone();
+
+        // Remove worktree and let orphan grace pass while a binary/build holds a lease.
+        fs::remove_dir_all(&repo).unwrap();
+        let _ = reconcile(
+            &f.policy,
+            &reg,
+            LifecyclePolicy::default(),
+            &f.env,
+            5_000,
+            false,
+        )
+        .unwrap();
+
+        let lease = crate::target_use::shared(
+            &reg.lease_scope(&namespace),
+            "cargo test --nocapture",
+            &mut std::io::sink(),
+        )
+        .unwrap();
+
+        let while_leased = reconcile(
+            &f.policy,
+            &reg,
+            LifecyclePolicy::default(),
+            &f.env,
+            6_000,
+            true,
+        )
+        .unwrap();
+        assert!(!while_leased.backings[0].eligible_for_reap);
+        assert_eq!(while_leased.backings[0].active_leases.len(), 1);
+        assert!(
+            while_leased.backings[0]
+                .reason
+                .contains("cargo test --nocapture")
+        );
+
+        drop(lease);
+        let after_drop = reconcile(
+            &f.policy,
+            &reg,
+            LifecyclePolicy::default(),
+            &f.env,
+            6_000,
+            true,
+        )
+        .unwrap();
+        assert!(after_drop.backings[0].eligible_for_reap);
+        assert!(after_drop.backings[0].active_leases.is_empty());
     }
 
     #[test]

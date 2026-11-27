@@ -660,6 +660,18 @@ enum TargetCommands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Run a command while holding a target-scoped shared build/run lease
+    Lease {
+        /// Workspace directory (defaults to current working directory)
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        /// Human-readable label shown in lease diagnostics
+        #[arg(long, value_name = "LABEL")]
+        label: Option<String>,
+        /// Command and arguments to run under the lease
+        #[arg(required = true, last = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// Report adoption identities without changing consent or inventory
     Reconcile {
         /// Explicit preview (reconciliation is always read-only)
@@ -1336,6 +1348,14 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
         Some(Commands::Targets {
             command: Some(TargetCommands::Reap { dry_run }),
         }) => managed_targets::cli::reap_preview(&config, dry_run, json),
+        Some(Commands::Targets {
+            command:
+                Some(TargetCommands::Lease {
+                    path,
+                    label,
+                    command,
+                }),
+        }) => managed_targets::cli::lease(path.as_deref(), label.as_deref(), &command),
         Some(Commands::Targets {
             command:
                 Some(TargetCommands::Reconcile {

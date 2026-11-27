@@ -91,6 +91,16 @@ impl Registry {
             root,
         })
     }
+    /// Owner-private lease root outside the build filesystem/quota.
+    pub fn lease_root(&self) -> PathBuf {
+        self.root.join("leases")
+    }
+
+    /// Target-scoped lease directory for a specific backing namespace.
+    pub fn lease_scope(&self, namespace: &Path) -> PathBuf {
+        crate::target_use::target_scope(&self.lease_root(), &namespace.to_string_lossy())
+    }
+
     fn verify(&self) -> Result<()> {
         checked_path(&self.root, true)?;
         ensure!(

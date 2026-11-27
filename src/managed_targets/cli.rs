@@ -392,6 +392,58 @@ mod unix_cli {
         }
         Ok(())
     }
+
+    pub(super) fn lease(
+        path: Option<&Path>,
+        label: Option<&str>,
+        command: &[OsString],
+    ) -> Result<()> {
+        use crate::managed_targets::unix::{Decision, Operation, plan_with_intents};
+
+        ensure!(!command.is_empty(), "lease requires a command after --");
+        let policy = Config::managed_storage()?
+            .context("managed-storage is not configured in host or user config")?;
+        let env = captured_env();
+        let cwd = resolve_cwd(path)?;
+        let cargo = resolve_cargo(&env);
+        let cargo_home = resolve_cargo_home(&env)?;
+        let registry = Registry::open_xdg(&env, &policy)?;
+        let inventory = registry.read()?;
+        let consumers: Vec<_> = inventory.consumers.values().cloned().collect();
+        let intents: Vec<_> = inventory.intents.values().cloned().collect();
+
+        let namespace = match plan_with_intents(
+            &policy,
+            &cwd,
+            &cargo,
+            &cargo_home,
+            &env,
+            Operation::Provision,
+            &consumers,
+            &intents,
+        )? {
+            Decision::Ready(plan) => plan.consumer.namespace,
+            Decision::OptOut(reason) => anyhow::bail!("cannot lease opted-out workspace: {reason}"),
+        };
+
+        let what = label
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| command[0].to_string_lossy().into_owned());
+        let _lease = crate::target_use::shared(
+            &registry.lease_scope(&namespace),
+            &what,
+            &mut std::io::stderr(),
+        )?;
+
+        let status = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .status()
+            .with_context(|| format!("spawning leased command {}", command[0].to_string_lossy()))?;
+        if !status.success() {
+            anyhow::bail!("leased command exited with {status}");
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn provision(
@@ -451,5 +503,21 @@ pub(crate) fn reap_preview(config: &Config, dry_run: bool, json: bool) -> Result
     {
         let _ = (config, dry_run, json);
         anyhow::bail!("managed target reap preview is only supported on Unix");
+    }
+}
+
+pub(crate) fn lease(
+    path: Option<&Path>,
+    label: Option<&str>,
+    command: &[std::ffi::OsString],
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        unix_cli::lease(path, label, command)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, label, command);
+        anyhow::bail!("managed target leases are only supported on Unix");
     }
 }

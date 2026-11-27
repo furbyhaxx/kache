@@ -74,6 +74,25 @@ fn holders_dir(cache_dir: &Path) -> PathBuf {
     cache_dir.join("target-use.holders")
 }
 
+fn current_boot_id() -> Option<&'static str> {
+    static BOOT_ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BOOT_ID
+        .get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            {
+                std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
+        })
+        .as_deref()
+}
+
 fn record_holder(cache_dir: &Path, what: &str) -> Option<PathBuf> {
     let dir = holders_dir(cache_dir);
     std::fs::create_dir_all(&dir).ok()?;
@@ -82,37 +101,73 @@ fn record_holder(cache_dir: &Path, what: &str) -> Option<PathBuf> {
         .unwrap_or_default();
     let pid = std::process::id();
     let record = dir.join(format!("{pid}-{}", since.as_nanos()));
-    // A tab cannot appear in the time, so `what` keeps any characters.
-    std::fs::write(&record, format!("{}\t{what}", since.as_secs())).ok()?;
+    // A tab cannot appear in the time or boot id, so `what` keeps any characters.
+    let payload = match current_boot_id() {
+        Some(boot_id) => format!("{}\tboot:{boot_id}\t{what}", since.as_secs()),
+        None => format!("{}\t{what}", since.as_secs()),
+    };
+    std::fs::write(&record, payload).ok()?;
     Some(record)
 }
 
-fn parse_holder(name: &str, text: &str) -> Option<Holder> {
+fn parse_holder_with_boot(name: &str, text: &str) -> Option<(Holder, Option<String>)> {
     let pid = name.split('-').next()?.parse().ok()?;
-    let (since, what) = text.split_once('\t')?;
-    Some(Holder {
-        pid,
-        what: what.trim().to_owned(),
-        since: since.parse().ok()?,
-    })
+    let (since, rest) = text.split_once('\t')?;
+    let since = since.parse().ok()?;
+    if let Some(after_prefix) = rest.strip_prefix("boot:")
+        && let Some((boot_id, what)) = after_prefix.split_once('\t')
+    {
+        return Some((
+            Holder {
+                pid,
+                what: what.trim().to_owned(),
+                since,
+            },
+            Some(boot_id.to_owned()),
+        ));
+    }
+    Some((
+        Holder {
+            pid,
+            what: rest.trim().to_owned(),
+            since,
+        },
+        None,
+    ))
+}
+
+#[cfg(test)]
+fn parse_holder(name: &str, text: &str) -> Option<Holder> {
+    parse_holder_with_boot(name, text).map(|(holder, _)| holder)
+}
+
+/// Directory for a target-scoped lease under `lease_root`, isolating unrelated builds.
+pub(crate) fn target_scope(lease_root: &Path, target_key: &str) -> PathBuf {
+    let digest = blake3::hash(target_key.as_bytes()).to_hex();
+    lease_root.join(digest.as_str())
 }
 
 /// The commands holding shared leases now, oldest first. A record left by a
-/// process that is gone is removed.
+/// process that is gone or from a previous boot is removed.
 pub(crate) fn holders(cache_dir: &Path) -> Vec<Holder> {
     let Ok(entries) = std::fs::read_dir(holders_dir(cache_dir)) else {
         return Vec::new();
     };
+    let boot_id = current_boot_id();
     let mut holders = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(holder) = std::fs::read_to_string(entry.path())
+        let Some((holder, recorded_boot)) = std::fs::read_to_string(entry.path())
             .ok()
-            .and_then(|text| parse_holder(&name, &text))
+            .and_then(|text| parse_holder_with_boot(&name, &text))
         else {
             continue;
         };
-        if crate::daemon::process_is_alive(holder.pid) {
+        let boot_matches = match (boot_id, recorded_boot.as_deref()) {
+            (Some(now_boot), Some(rec_boot)) => now_boot == rec_boot,
+            _ => true,
+        };
+        if boot_matches && crate::daemon::process_is_alive(holder.pid) {
             holders.push(holder);
         } else {
             let _ = std::fs::remove_file(entry.path());
@@ -134,6 +189,43 @@ pub(crate) fn blockers(cache_dir: &Path) -> Option<Vec<Holder>> {
             None
         }
         Err(_) => Some(holders(cache_dir)),
+    }
+}
+
+/// Read-only blocker probe that never creates lock files or removes stale records.
+/// Used by `--dry-run` previews and status queries.
+pub(crate) fn blockers_readonly(cache_dir: &Path) -> Option<Vec<Holder>> {
+    let lock_path = cache_dir.join("target-use.lock");
+    let file = OpenOptions::new().read(true).open(&lock_path).ok()?;
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            None
+        }
+        Err(_) => {
+            let boot_id = current_boot_id();
+            let mut found = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(holders_dir(cache_dir)) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let Some((holder, recorded_boot)) = std::fs::read_to_string(entry.path())
+                        .ok()
+                        .and_then(|text| parse_holder_with_boot(&name, &text))
+                    else {
+                        continue;
+                    };
+                    let boot_matches = match (boot_id, recorded_boot.as_deref()) {
+                        (Some(now_boot), Some(rec_boot)) => now_boot == rec_boot,
+                        _ => true,
+                    };
+                    if boot_matches && crate::daemon::process_is_alive(holder.pid) {
+                        found.push(holder);
+                    }
+                }
+            }
+            found.sort_by_key(|h| (h.since, h.pid));
+            Some(found)
+        }
     }
 }
 
@@ -406,6 +498,44 @@ mod tests {
         std::fs::remove_file(holder_record(dir.path())).unwrap();
         std::fs::create_dir(holder_record(dir.path())).unwrap();
         assert_eq!(waiting(dir.path()), anonymous);
+    }
+
+    #[test]
+    fn target_scoped_leases_isolate_unrelated_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let scope_a = target_scope(root.path(), "owner/repo/branch-a");
+        let scope_b = target_scope(root.path(), "owner/repo/branch-b");
+        assert_ne!(scope_a, scope_b);
+
+        let lease_a = shared(&scope_a, "cargo test", &mut io::sink()).unwrap();
+        assert!(try_exclusive(&scope_a).unwrap().is_none());
+        assert!(blockers_readonly(&scope_a).is_some());
+        // Unrelated target B is not blocked and readonly probe creates no files.
+        assert!(blockers_readonly(&scope_b).is_none());
+        assert!(!scope_b.exists());
+        assert!(try_exclusive(&scope_b).unwrap().is_some());
+
+        drop(lease_a);
+        assert!(blockers_readonly(&scope_a).is_none());
+        assert!(try_exclusive(&scope_a).unwrap().is_some());
+    }
+
+    #[test]
+    fn stale_boot_id_record_is_rejected_even_for_live_pid() {
+        if current_boot_id().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let hdir = holders_dir(dir.path());
+        std::fs::create_dir_all(&hdir).unwrap();
+        let stale = hdir.join(format!("{}-1", std::process::id()));
+        std::fs::write(
+            &stale,
+            "100\tboot:00000000-0000-0000-0000-000000000000\tcargo build",
+        )
+        .unwrap();
+        assert!(holders(dir.path()).is_empty());
+        assert!(!stale.exists());
     }
 
     #[test]

@@ -619,6 +619,18 @@ enum TargetCommands {
         #[arg(long)]
         ephemeral: bool,
     },
+    /// Recursively migrate existing non-symlink Cargo target directories into managed storage
+    Absorb {
+        /// Root directory to scan for Cargo workspaces with real target directories
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        /// Preview planned migrations and conflicts without modifying any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm migrating target directories and replacing them with symlinks
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
     /// Consent to future cleanup of an external target's entire backing directory
     Adopt {
         /// Workspace, target symlink, or backing directory
@@ -1295,6 +1307,9 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
                     ephemeral,
                 }),
         }) => managed_targets::cli::provision(&config, path.as_deref(), dry_run, ephemeral, json),
+        Some(Commands::Targets {
+            command: Some(TargetCommands::Absorb { path, dry_run, yes }),
+        }) => managed_targets::cli::absorb(&config, &path, dry_run, yes, json),
         Some(Commands::Targets {
             command: Some(TargetCommands::Adopt { path, yes }),
         }) => cli::target_adopt(&config, &path, yes, json),

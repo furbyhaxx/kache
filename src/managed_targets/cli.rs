@@ -146,6 +146,115 @@ mod unix_cli {
         }
         Ok(())
     }
+
+    pub(super) fn absorb(
+        config: &Config,
+        path: &Path,
+        dry_run: bool,
+        yes: bool,
+        json: bool,
+    ) -> Result<()> {
+        use crate::managed_targets::absorb::{
+            AbsorbItemOutcome, AbsorbOptions, absorb as run_absorb,
+        };
+
+        let policy = Config::managed_storage()?
+            .context("managed-storage is not configured in host or user config")?;
+        let env = captured_env();
+        let scan_root = resolve_cwd(Some(path))?;
+        let cargo = resolve_cargo(&env);
+        let cargo_home = resolve_cargo_home(&env)?;
+        let registry = Registry::open_xdg(&env, &policy)?;
+
+        let mut adopt_roots = config.external_target_roots.clone();
+        let target_root = policy.target_root();
+        if !adopt_roots.iter().any(|r| r == &target_root) {
+            adopt_roots.push(target_root);
+        }
+
+        let report = run_absorb(
+            &policy,
+            &registry,
+            &scan_root,
+            &cargo,
+            &cargo_home,
+            &env,
+            AbsorbOptions { dry_run, yes },
+            |backing_path, backing_file| {
+                let store = Store::open(config)?;
+                let adoption =
+                    store.adopt_external_target_pinned(backing_path, &adopt_roots, backing_file)?;
+                Ok(adoption.id)
+            },
+        )?;
+
+        if json {
+            crate::machine::emit("targets-absorb", &report, Vec::new())?;
+        } else {
+            for item in &report.items {
+                match item {
+                    AbsorbItemOutcome::DryRun { source, backing } => {
+                        println!("dry-run: {} -> {}", source.display(), backing.display());
+                    }
+                    AbsorbItemOutcome::OptOut { workspace, reason } => {
+                        println!("opt-out: {} ({reason})", workspace.display());
+                    }
+                    AbsorbItemOutcome::Migrated {
+                        source,
+                        backing,
+                        adoption_id,
+                    } => {
+                        let note = match adoption_id {
+                            Some(id) => format!("adopted #{id}"),
+                            None => "retain policy".into(),
+                        };
+                        println!(
+                            "migrated: {} -> {} ({note})",
+                            source.display(),
+                            backing.display()
+                        );
+                    }
+                    AbsorbItemOutcome::PartialAdoptionFailed {
+                        source,
+                        backing,
+                        error,
+                    } => {
+                        eprintln!(
+                            "adoption-failed: {} -> {} ({error})",
+                            source.display(),
+                            backing.display()
+                        );
+                    }
+                    AbsorbItemOutcome::Error { workspace, error } => {
+                        eprintln!("error: {} ({error})", workspace.display());
+                    }
+                }
+            }
+            for err in &report.discovery_errors {
+                eprintln!("discovery-error: {err}");
+            }
+            println!(
+                "absorb: candidates={} migrated={} adopted={} adoption-failed={} opted-out={} errors={} discovery-errors={} dry-run={}",
+                report.candidates,
+                report.migrated,
+                report.adopted,
+                report.adoption_failed,
+                report.opted_out,
+                report.errors,
+                report.discovery_errors.len(),
+                if report.dry_run { "yes" } else { "no" },
+            );
+        }
+
+        ensure!(
+            !report.has_failures(),
+            "absorb finished with errors={}, adoption_failed={}, discovery_errors={}",
+            report.errors,
+            report.adoption_failed,
+            report.discovery_errors.len()
+        );
+        Ok(())
+    }
 }
 
 pub(crate) fn provision(
@@ -163,5 +272,23 @@ pub(crate) fn provision(
     {
         let _ = (config, path, dry_run, ephemeral, json);
         anyhow::bail!("managed target provisioning is only supported on Unix");
+    }
+}
+
+pub(crate) fn absorb(
+    config: &Config,
+    path: &Path,
+    dry_run: bool,
+    yes: bool,
+    json: bool,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        unix_cli::absorb(config, path, dry_run, yes, json)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (config, path, dry_run, yes, json);
+        anyhow::bail!("managed target absorption is only supported on Unix");
     }
 }

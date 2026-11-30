@@ -5266,11 +5266,7 @@ mod external_target_inventory {
             .collect();
         assert!(!columns.iter().any(|name| name.contains("mount")));
         drop(db);
-        for (column, value) in [
-            (
-                "device",
-                rusqlite::types::Value::Text((adoption.identity.device + 1).to_string()),
-            ),
+        let mut mutations: Vec<(&str, rusqlite::types::Value)> = vec![
             (
                 "inode",
                 rusqlite::types::Value::Text((adoption.identity.inode + 1).to_string()),
@@ -5284,7 +5280,41 @@ mod external_target_inventory {
                 "consent_revision",
                 rusqlite::types::Value::Integer(adoption.consent_revision + 1),
             ),
-        ] {
+        ];
+        if let Some(fsid) = adoption.btrfs_fsid {
+            let mut other_fsid = fsid;
+            other_fsid[0] ^= 0xff;
+            mutations.push((
+                "btrfs_fsid",
+                rusqlite::types::Value::Blob(other_fsid.to_vec()),
+            ));
+            f.inventory_db()
+                .execute(
+                    "UPDATE external_target_adoptions SET device = ?1",
+                    [(adoption.identity.device + 1).to_string()],
+                )
+                .unwrap();
+            let mut expected = adoption.clone();
+            expected.identity.device += 1;
+            assert_eq!(
+                f.store.verify_adoption(&pinned).unwrap(),
+                Some(expected),
+                "stable btrfs row must verify across device change"
+            );
+            f.inventory_db()
+                .execute(
+                    "UPDATE external_target_adoptions SET device = ?1",
+                    [adoption.identity.device.to_string()],
+                )
+                .unwrap();
+        } else {
+            mutations.push((
+                "device",
+                rusqlite::types::Value::Text((adoption.identity.device + 1).to_string()),
+            ));
+            mutations.push(("btrfs_fsid", rusqlite::types::Value::Blob(vec![0x5a; 16])));
+        }
+        for (column, value) in mutations {
             f.inventory_db()
                 .execute(
                     &format!("UPDATE external_target_adoptions SET {column} = ?1"),
@@ -5293,8 +5323,15 @@ mod external_target_inventory {
                 .unwrap();
             assert_eq!(f.store.verify_adoption(&pinned).unwrap(), None, "{column}");
             f.inventory_db().execute(
-                "UPDATE external_target_adoptions SET device = ?1, inode = ?2, handle_type = ?3, handle_bytes = ?4, consent_revision = ?5",
-                params![adoption.identity.device.to_string(), adoption.identity.inode.to_string(), adoption.handle.handle_type, &adoption.handle.bytes, adoption.consent_revision],
+                "UPDATE external_target_adoptions SET device = ?1, inode = ?2, handle_type = ?3, handle_bytes = ?4, btrfs_fsid = ?5, consent_revision = ?6",
+                params![
+                    adoption.identity.device.to_string(),
+                    adoption.identity.inode.to_string(),
+                    adoption.handle.handle_type,
+                    &adoption.handle.bytes,
+                    adoption.btrfs_fsid.as_ref().map(<[u8; 16]>::as_slice),
+                    adoption.consent_revision,
+                ],
             ).unwrap();
         }
         assert_eq!(f.store.verify_adoption(&pinned).unwrap(), Some(adoption));
@@ -5377,7 +5414,336 @@ mod external_target_inventory {
         let version: i64 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
+        assert_eq!(version, EXTERNAL_TARGET_INVENTORY_SCHEMA);
+    }
+
+    #[test]
+    fn external_target_adoption_btrfs_stable_vs_legacy_identity_matching() {
+        let fsid_a = [0x11_u8; 16];
+        let fsid_b = [0x22_u8; 16];
+        let btrfs_handle = kache_fs::OpaqueFileHandle {
+            handle_type: FILEID_BTRFS_WITHOUT_PARENT,
+            bytes: vec![0xab; 20],
+        };
+        let mut stable = ExternalTargetAdoption {
+            id: 7,
+            backing_path: PathBuf::from("/mnt/cache/target/demo"),
+            identity: crate::filesystem::PathIdentity {
+                device: 42,
+                inode: 256,
+            },
+            handle: btrfs_handle.clone(),
+            btrfs_fsid: Some(fsid_a),
+            adopted_at: 1_700_000_000,
+            consent_revision: EXTERNAL_TARGET_CONSENT_REVISION,
+        };
+        let rebooted = ObservedAdoptionIdentity {
+            identity: crate::filesystem::PathIdentity {
+                device: 99,
+                inode: 256,
+            },
+            handle: btrfs_handle.clone(),
+            btrfs_fsid: Some(fsid_a),
+        };
+        assert!(adoption_matches_observed(&stable, &rebooted));
+
+        let wrong_fsid = ObservedAdoptionIdentity {
+            btrfs_fsid: Some(fsid_b),
+            ..rebooted.clone()
+        };
+        assert!(!adoption_matches_observed(&stable, &wrong_fsid));
+        let non_btrfs_same_dev = ObservedAdoptionIdentity {
+            identity: stable.identity,
+            handle: btrfs_handle.clone(),
+            btrfs_fsid: None,
+        };
+        assert!(!adoption_matches_observed(&stable, &non_btrfs_same_dev));
+
+        stable.btrfs_fsid = None;
+        assert!(!adoption_matches_observed(&stable, &rebooted));
+        let legacy_same_dev = ObservedAdoptionIdentity {
+            identity: stable.identity,
+            handle: btrfs_handle,
+            btrfs_fsid: Some(fsid_a),
+        };
+        assert!(adoption_matches_observed(&stable, &legacy_same_dev));
+    }
+
+    #[test]
+    fn external_target_adoption_overlap_filesystem_predicate_ignores_recycled_devices() {
+        let fsid_a = [0x11_u8; 16];
+        let fsid_b = [0x22_u8; 16];
+        let stable = ExternalTargetAdoption {
+            id: 1,
+            backing_path: PathBuf::from("/mnt/cache/target/a"),
+            identity: crate::filesystem::PathIdentity {
+                device: 42,
+                inode: 256,
+            },
+            handle: kache_fs::OpaqueFileHandle {
+                handle_type: FILEID_BTRFS_WITHOUT_PARENT,
+                bytes: vec![0xcd; 20],
+            },
+            btrfs_fsid: Some(fsid_a),
+            adopted_at: 1_700_000_000,
+            consent_revision: EXTERNAL_TARGET_CONSENT_REVISION,
+        };
+        assert!(adoption_may_share_backing_filesystem(
+            &stable,
+            99,
+            Some(fsid_a)
+        ));
+        assert!(!adoption_may_share_backing_filesystem(&stable, 42, None));
+        assert!(!adoption_may_share_backing_filesystem(
+            &stable,
+            42,
+            Some(fsid_b)
+        ));
+
+        let legacy = ExternalTargetAdoption {
+            btrfs_fsid: None,
+            ..stable
+        };
+        assert!(adoption_may_share_backing_filesystem(&legacy, 42, None));
+        assert!(!adoption_may_share_backing_filesystem(
+            &legacy,
+            99,
+            Some(fsid_a)
+        ));
+    }
+
+    #[test]
+    fn external_target_adoption_refresh_predicate_upgrades_legacy_btrfs_and_rejects_spoofed() {
+        let fsid_a = [0x11_u8; 16];
+        let fsid_b = [0x22_u8; 16];
+        let btrfs_handle = kache_fs::OpaqueFileHandle {
+            handle_type: FILEID_BTRFS_WITHOUT_PARENT,
+            bytes: vec![0xef; 20],
+        };
+        let legacy_btrfs = ExternalTargetAdoption {
+            id: 11,
+            backing_path: PathBuf::from("/mnt/cache/target/legacy"),
+            identity: crate::filesystem::PathIdentity {
+                device: 42,
+                inode: 512,
+            },
+            handle: btrfs_handle.clone(),
+            btrfs_fsid: None,
+            adopted_at: 1_700_000_123,
+            consent_revision: EXTERNAL_TARGET_CONSENT_REVISION,
+        };
+        let rebooted = ObservedAdoptionIdentity {
+            identity: crate::filesystem::PathIdentity {
+                device: 99,
+                inode: 512,
+            },
+            handle: btrfs_handle.clone(),
+            btrfs_fsid: Some(fsid_a),
+        };
+        let refreshed = evaluate_adoption_refresh(&legacy_btrfs, &rebooted).unwrap();
+        let expected = ExternalTargetAdoption {
+            identity: rebooted.identity,
+            btrfs_fsid: Some(fsid_a),
+            ..legacy_btrfs.clone()
+        };
+        assert_eq!(refreshed, RefreshDecision::Update(expected.clone()));
+
+        // Spoofed or non-generation-bearing legacy handles must fail closed.
+        let spoofed_non_btrfs_type = kache_fs::OpaqueFileHandle {
+            handle_type: 1,
+            bytes: vec![0x01; 8],
+        };
+        let spoofed_adoption = ExternalTargetAdoption {
+            handle: spoofed_non_btrfs_type.clone(),
+            ..legacy_btrfs.clone()
+        };
+        let spoofed_observed = ObservedAdoptionIdentity {
+            handle: spoofed_non_btrfs_type,
+            ..rebooted.clone()
+        };
+        assert!(evaluate_adoption_refresh(&spoofed_adoption, &spoofed_observed).is_err());
+
+        let truncated_btrfs = kache_fs::OpaqueFileHandle {
+            handle_type: FILEID_BTRFS_WITHOUT_PARENT,
+            bytes: vec![0xef; 19],
+        };
+        let truncated_adoption = ExternalTargetAdoption {
+            handle: truncated_btrfs.clone(),
+            ..legacy_btrfs.clone()
+        };
+        let truncated_observed = ObservedAdoptionIdentity {
+            handle: truncated_btrfs,
+            ..rebooted.clone()
+        };
+        assert!(evaluate_adoption_refresh(&truncated_adoption, &truncated_observed).is_err());
+
+        let wrong_handle_observed = ObservedAdoptionIdentity {
+            handle: kache_fs::OpaqueFileHandle {
+                handle_type: FILEID_BTRFS_WITHOUT_PARENT,
+                bytes: vec![0x01; 20],
+            },
+            ..rebooted.clone()
+        };
+        assert!(evaluate_adoption_refresh(&legacy_btrfs, &wrong_handle_observed).is_err());
+
+        // Stable row: unchanged when device matches, updates device when renumbered, fails closed on mismatch.
+        assert_eq!(
+            evaluate_adoption_refresh(&expected, &rebooted).unwrap(),
+            RefreshDecision::Unchanged(expected.clone())
+        );
+        let renumbered_again = ObservedAdoptionIdentity {
+            identity: crate::filesystem::PathIdentity {
+                device: 120,
+                inode: 512,
+            },
+            ..rebooted.clone()
+        };
+        let expected_again = ExternalTargetAdoption {
+            identity: renumbered_again.identity,
+            ..expected.clone()
+        };
+        assert_eq!(
+            evaluate_adoption_refresh(&expected, &renumbered_again).unwrap(),
+            RefreshDecision::Update(expected_again)
+        );
+        let mismatched_fsid = ObservedAdoptionIdentity {
+            btrfs_fsid: Some(fsid_b),
+            ..rebooted
+        };
+        assert!(evaluate_adoption_refresh(&expected, &mismatched_fsid).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_target_adoption_reads_v3_as_legacy_and_migrates_to_v4_on_write() {
+        let _serial = serialize_inventory_tests();
+        let f = Fixture::new();
+        let adoption = f
+            .store
+            .adopt_external_target(&f.backing, std::slice::from_ref(&f.allowed))
+            .unwrap();
+        let pinned = open_inventory_directory(&f.backing, false).unwrap();
+        f.inventory_db()
+            .execute_batch(
+                "CREATE TABLE external_target_adoptions_v3 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    backing_path TEXT NOT NULL,
+                    device TEXT NOT NULL,
+                    inode TEXT NOT NULL,
+                    handle_type INTEGER NOT NULL,
+                    handle_bytes BLOB NOT NULL,
+                    adopted_at INTEGER NOT NULL,
+                    consent_revision INTEGER NOT NULL
+                );
+                INSERT INTO external_target_adoptions_v3
+                    (id, backing_path, device, inode, handle_type, handle_bytes, adopted_at, consent_revision)
+                    SELECT id, backing_path, device, inode, handle_type, handle_bytes, adopted_at, consent_revision
+                    FROM external_target_adoptions;
+                DROP TABLE external_target_adoptions;
+                ALTER TABLE external_target_adoptions_v3 RENAME TO external_target_adoptions;
+                PRAGMA user_version = 3;",
+            )
+            .unwrap();
+
+        let readonly = Store::open_read_only(test_config(&f.store.config.cache_dir)).unwrap();
+        let before = ro_tree_snapshot(&f.store.config.cache_dir);
+        let expected_legacy = ExternalTargetAdoption {
+            btrfs_fsid: None,
+            ..adoption.clone()
+        };
+        assert_eq!(
+            readonly.list_adoptions().unwrap(),
+            vec![expected_legacy.clone()]
+        );
+        assert_eq!(
+            readonly.verify_adoption(&pinned).unwrap(),
+            Some(expected_legacy.clone())
+        );
+        let dry_run = readonly
+            .refresh_external_target_adoption_pinned(&f.backing, &pinned, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dry_run.id, adoption.id);
+        assert_eq!(dry_run.adopted_at, adoption.adopted_at);
+        assert_eq!(dry_run.consent_revision, adoption.consent_revision);
+        assert_eq!(dry_run.btrfs_fsid, adoption.btrfs_fsid);
+        assert_eq!(ro_tree_snapshot(&f.store.config.cache_dir), before);
+        let version: i64 = f
+            .inventory_db()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
         assert_eq!(version, 3);
+
+        let applied = f
+            .store
+            .refresh_external_target_adoption_pinned(&f.backing, &pinned, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(applied, adoption);
+        let version: i64 = f
+            .inventory_db()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, EXTERNAL_TARGET_INVENTORY_SCHEMA);
+        assert_eq!(f.store.list_adoptions().unwrap(), vec![adoption]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_target_adoption_refresh_pinned_absent_and_mismatch_behavior() {
+        let _serial = serialize_inventory_tests();
+        let f = Fixture::new();
+        let pinned = open_inventory_directory(&f.backing, false).unwrap();
+        assert_eq!(
+            f.store
+                .refresh_external_target_adoption_pinned(&f.backing, &pinned, false)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            f.store
+                .refresh_external_target_adoption_pinned(&f.backing, &pinned, true)
+                .unwrap(),
+            None
+        );
+        assert!(!f.inventory_path().exists());
+
+        let other = f.allowed.join("other");
+        fs::create_dir(&other).unwrap();
+        let adopted = f
+            .store
+            .adopt_external_target(&other, std::slice::from_ref(&f.allowed))
+            .unwrap();
+        assert_eq!(
+            f.store
+                .refresh_external_target_adoption_pinned(&f.backing, &pinned, true)
+                .unwrap(),
+            None
+        );
+        assert_eq!(f.store.list_adoptions().unwrap(), vec![adopted.clone()]);
+
+        let other_pinned = open_inventory_directory(&other, false).unwrap();
+        assert!(matches!(
+            f.store
+                .refresh_external_target_adoption_pinned(&other, &pinned, false),
+            Err(ExternalTargetAdoptionError::Changed { .. })
+        ));
+        f.inventory_db()
+            .execute(
+                "UPDATE external_target_adoptions SET handle_bytes = ?1 WHERE id = ?2",
+                params![vec![0xff_u8], adopted.id],
+            )
+            .unwrap();
+        assert!(
+            f.store
+                .refresh_external_target_adoption_pinned(&other, &other_pinned, false)
+                .is_err()
+        );
+        assert!(
+            f.store
+                .refresh_external_target_adoption_pinned(&other, &other_pinned, true)
+                .is_err()
+        );
     }
 
     #[test]

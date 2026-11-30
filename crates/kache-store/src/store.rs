@@ -1071,6 +1071,8 @@ pub struct ExternalTargetAdoption {
     pub identity: crate::filesystem::PathIdentity,
     /// Opaque filesystem handle exported from the same descriptor.
     pub handle: kache_fs::OpaqueFileHandle,
+    /// Btrfs filesystem UUID recorded for reboot-stable matching, when on Btrfs.
+    pub btrfs_fsid: Option<[u8; 16]>,
     /// Unix seconds when consent was recorded.
     pub adopted_at: i64,
     /// Revision of the consent statement accepted by the user.
@@ -1959,7 +1961,7 @@ const EXTERNAL_TARGET_INVENTORY_FILES: [&str; 5] = [
     "external-target-inventory.db-wal",
     "external-target-inventory.db-shm",
 ];
-const EXTERNAL_TARGET_INVENTORY_SCHEMA: i64 = 3;
+const EXTERNAL_TARGET_INVENTORY_SCHEMA: i64 = 4;
 const EXTERNAL_TARGET_CONSENT_REVISION: i64 = 1;
 const EXTERNAL_TARGET_INVENTORY_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -2426,7 +2428,7 @@ fn open_external_target_inventory_mode_with_mount_query(
                 INSERT INTO external_target_inventory_cursor VALUES (1, 0);",
             )?;
         }
-        if (0..EXTERNAL_TARGET_INVENTORY_SCHEMA).contains(&generation) {
+        if (0..3).contains(&generation) {
             transaction.execute_batch(
                 "CREATE TABLE external_target_adoptions (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2435,10 +2437,16 @@ fn open_external_target_inventory_mode_with_mount_query(
                     inode TEXT NOT NULL,
                     handle_type INTEGER NOT NULL,
                     handle_bytes BLOB NOT NULL,
+                    btrfs_fsid BLOB,
                     adopted_at INTEGER NOT NULL,
                     consent_revision INTEGER NOT NULL
                 );
-                PRAGMA user_version = 3;",
+                PRAGMA user_version = 4;",
+            )?;
+        } else if generation == 3 {
+            transaction.execute_batch(
+                "ALTER TABLE external_target_adoptions ADD COLUMN btrfs_fsid BLOB;
+                PRAGMA user_version = 4;",
             )?;
         } else if generation != EXTERNAL_TARGET_INVENTORY_SCHEMA {
             anyhow::bail!(
@@ -2461,8 +2469,44 @@ fn open_external_target_inventory_mode_with_mount_query(
 fn inventory_adoptions(
     db: &Connection,
 ) -> ExternalTargetAdoptionResult<Vec<ExternalTargetAdoption>> {
+    let generation: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let mut adoptions = Vec::new();
+    if generation == 3 {
+        let mut stmt = db.prepare(
+            "SELECT id, backing_path, device, inode, handle_type, handle_bytes, adopted_at, consent_revision
+             FROM external_target_adoptions ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i32>(4)?,
+                row.get::<_, Vec<u8>>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, path, device, inode, handle_type, bytes, adopted_at, consent_revision) = row?;
+            adoptions.push(ExternalTargetAdoption {
+                id,
+                backing_path: path.into(),
+                identity: crate::filesystem::PathIdentity {
+                    device: device.parse().context("invalid adopted backing device")?,
+                    inode: inode.parse().context("invalid adopted backing inode")?,
+                },
+                handle: kache_fs::OpaqueFileHandle { handle_type, bytes },
+                btrfs_fsid: None,
+                adopted_at,
+                consent_revision,
+            });
+        }
+        return Ok(adoptions);
+    }
     let mut stmt = db.prepare(
-        "SELECT id, backing_path, device, inode, handle_type, handle_bytes, adopted_at, consent_revision
+        "SELECT id, backing_path, device, inode, handle_type, handle_bytes, btrfs_fsid, adopted_at, consent_revision
          FROM external_target_adoptions ORDER BY id",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -2473,13 +2517,20 @@ fn inventory_adoptions(
             row.get::<_, String>(3)?,
             row.get::<_, i32>(4)?,
             row.get::<_, Vec<u8>>(5)?,
-            row.get::<_, i64>(6)?,
+            row.get::<_, Option<Vec<u8>>>(6)?,
             row.get::<_, i64>(7)?,
+            row.get::<_, i64>(8)?,
         ))
     })?;
-    let mut adoptions = Vec::new();
     for row in rows {
-        let (id, path, device, inode, handle_type, bytes, adopted_at, consent_revision) = row?;
+        let (id, path, device, inode, handle_type, bytes, btrfs_fsid, adopted_at, consent_revision) =
+            row?;
+        let btrfs_fsid = btrfs_fsid
+            .map(|raw| {
+                <[u8; 16]>::try_from(raw.as_slice())
+                    .map_err(|_| anyhow::anyhow!("invalid adopted backing btrfs_fsid"))
+            })
+            .transpose()?;
         adoptions.push(ExternalTargetAdoption {
             id,
             backing_path: path.into(),
@@ -2488,6 +2539,7 @@ fn inventory_adoptions(
                 inode: inode.parse().context("invalid adopted backing inode")?,
             },
             handle: kache_fs::OpaqueFileHandle { handle_type, bytes },
+            btrfs_fsid,
             adopted_at,
             consent_revision,
         });
@@ -2495,18 +2547,161 @@ fn inventory_adoptions(
     Ok(adoptions)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedAdoptionIdentity {
+    identity: crate::filesystem::PathIdentity,
+    handle: kache_fs::OpaqueFileHandle,
+    btrfs_fsid: Option<[u8; 16]>,
+}
+
+fn adoption_identity_matches_observed(
+    adoption: &ExternalTargetAdoption,
+    observed: &ObservedAdoptionIdentity,
+) -> bool {
+    if adoption.identity.inode != observed.identity.inode || adoption.handle != observed.handle {
+        return false;
+    }
+    match adoption.btrfs_fsid {
+        Some(fsid) => observed.btrfs_fsid == Some(fsid),
+        None => adoption.identity.device == observed.identity.device,
+    }
+}
+
+fn adoption_matches_observed(
+    adoption: &ExternalTargetAdoption,
+    observed: &ObservedAdoptionIdentity,
+) -> bool {
+    adoption.consent_revision == EXTERNAL_TARGET_CONSENT_REVISION
+        && adoption_identity_matches_observed(adoption, observed)
+}
+
+#[cfg(any(target_os = "linux", test))]
+const FILEID_BTRFS_WITHOUT_PARENT: i32 = 0x4d;
+#[cfg(any(target_os = "linux", test))]
+const FILEID_BTRFS_WITH_PARENT: i32 = 0x4e;
+#[cfg(any(target_os = "linux", test))]
+const FILEID_BTRFS_WITH_PARENT_ROOT: i32 = 0x4f;
+
+#[cfg(any(target_os = "linux", test))]
+fn is_btrfs_generation_bearing_handle(handle: &kache_fs::OpaqueFileHandle) -> bool {
+    let min_len = match handle.handle_type {
+        FILEID_BTRFS_WITHOUT_PARENT => 20,
+        FILEID_BTRFS_WITH_PARENT => 32,
+        FILEID_BTRFS_WITH_PARENT_ROOT => 40,
+        _ => return false,
+    };
+    handle.bytes.len() >= min_len
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn adoption_may_share_backing_filesystem(
+    adoption: &ExternalTargetAdoption,
+    backing_device: u64,
+    backing_btrfs_fsid: Option<[u8; 16]>,
+) -> bool {
+    match adoption.btrfs_fsid {
+        Some(adopted_fsid) => backing_btrfs_fsid == Some(adopted_fsid),
+        None => adoption.identity.device == backing_device,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RefreshDecision {
+    Unchanged(ExternalTargetAdoption),
+    Update(ExternalTargetAdoption),
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn evaluate_adoption_refresh(
+    adoption: &ExternalTargetAdoption,
+    observed: &ObservedAdoptionIdentity,
+) -> Result<RefreshDecision> {
+    if adoption.consent_revision != EXTERNAL_TARGET_CONSENT_REVISION {
+        anyhow::bail!(
+            "adoption {} at {} has unsupported consent revision {}",
+            adoption.id,
+            adoption.backing_path.display(),
+            adoption.consent_revision
+        );
+    }
+    match adoption.btrfs_fsid {
+        Some(_) => {
+            if !adoption_matches_observed(adoption, observed) {
+                anyhow::bail!(
+                    "adoption {} at {} does not match pinned backing identity",
+                    adoption.id,
+                    adoption.backing_path.display()
+                );
+            }
+            if adoption.identity.device == observed.identity.device {
+                Ok(RefreshDecision::Unchanged(adoption.clone()))
+            } else {
+                let mut refreshed = adoption.clone();
+                refreshed.identity.device = observed.identity.device;
+                Ok(RefreshDecision::Update(refreshed))
+            }
+        }
+        None => match observed.btrfs_fsid {
+            Some(fsid) => {
+                if adoption.identity.inode != observed.identity.inode
+                    || adoption.handle != observed.handle
+                    || !is_btrfs_generation_bearing_handle(&adoption.handle)
+                {
+                    anyhow::bail!(
+                        "legacy adoption {} at {} does not match pinned Btrfs backing",
+                        adoption.id,
+                        adoption.backing_path.display()
+                    );
+                }
+                let mut refreshed = adoption.clone();
+                refreshed.identity.device = observed.identity.device;
+                refreshed.btrfs_fsid = Some(fsid);
+                Ok(RefreshDecision::Update(refreshed))
+            }
+            None => {
+                if !adoption_matches_observed(adoption, observed) {
+                    anyhow::bail!(
+                        "adoption {} at {} does not match pinned backing identity",
+                        adoption.id,
+                        adoption.backing_path.display()
+                    );
+                }
+                Ok(RefreshDecision::Unchanged(adoption.clone()))
+            }
+        },
+    }
+}
+
 fn adoption_matches_file(adoption: &ExternalTargetAdoption, file: &fs::File) -> Result<bool> {
     if !file.metadata()?.is_dir() {
         return Ok(false);
     }
     let identity = kache_fs::handle_identity(file)?;
-    if adoption.identity.device != identity.dev || adoption.identity.inode != identity.ino {
+    if adoption.identity.inode != identity.ino {
         return Ok(false);
     }
-    Ok(
-        adoption.consent_revision == EXTERNAL_TARGET_CONSENT_REVISION
-            && adoption.handle == kache_fs::export_file_handle(file)?.handle,
-    )
+    if adoption.btrfs_fsid.is_none() && adoption.identity.device != identity.dev {
+        return Ok(false);
+    }
+    #[cfg(target_os = "linux")]
+    let btrfs_fsid = if adoption.btrfs_fsid.is_some() {
+        kache_fs::btrfs_fsid(file)?
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let btrfs_fsid = None;
+    let handle = kache_fs::export_file_handle(file)?.handle;
+    let observed = ObservedAdoptionIdentity {
+        identity: crate::filesystem::PathIdentity {
+            device: identity.dev,
+            inode: identity.ino,
+        },
+        handle,
+        btrfs_fsid,
+    };
+    Ok(adoption_matches_observed(adoption, &observed))
 }
 
 #[cfg(target_os = "linux")]
@@ -2518,6 +2713,7 @@ struct AdoptionBacking {
     file: fs::File,
     identity: crate::filesystem::PathIdentity,
     handle: kache_fs::OpaqueFileHandle,
+    btrfs_fsid: Option<[u8; 16]>,
 }
 
 #[cfg(target_os = "linux")]
@@ -2573,6 +2769,8 @@ impl AdoptionBacking {
         let handle = kache_fs::export_file_handle(&file)
             .with_context(|| format!("exporting backing handle for {}", input.display()))?
             .handle;
+        let btrfs_fsid = kache_fs::btrfs_fsid(&file)
+            .with_context(|| format!("identifying Btrfs filesystem for {}", input.display()))?;
         let backing = Self {
             input: normalized_input,
             source,
@@ -2581,6 +2779,7 @@ impl AdoptionBacking {
             file,
             identity,
             handle,
+            btrfs_fsid,
         };
         if !backing.unchanged() {
             return Err(ExternalTargetAdoptionError::Changed {
@@ -2588,6 +2787,28 @@ impl AdoptionBacking {
             });
         }
         Ok(backing)
+    }
+
+    fn observed_identity(&self) -> ObservedAdoptionIdentity {
+        ObservedAdoptionIdentity {
+            identity: self.identity,
+            handle: self.handle.clone(),
+            btrfs_fsid: self.btrfs_fsid,
+        }
+    }
+
+    fn matches_expected(&self, expected: &fs::File) -> Result<bool> {
+        if !expected.metadata()?.is_dir() {
+            return Ok(false);
+        }
+        let identity = kache_fs::handle_identity(expected)?;
+        if identity.dev != self.identity.device || identity.ino != self.identity.inode {
+            return Ok(false);
+        }
+        if kache_fs::export_file_handle(expected)?.handle != self.handle {
+            return Ok(false);
+        }
+        Ok(kache_fs::btrfs_fsid(expected)? == self.btrfs_fsid)
     }
 
     fn unchanged(&self) -> bool {
@@ -5655,15 +5876,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 let Some(expected) = expected else {
                     return Ok(true);
                 };
-                if !expected.metadata()?.is_dir() {
-                    return Ok(false);
-                }
-                let identity = kache_fs::handle_identity(expected)?;
-                if identity.dev != backing.identity.device || identity.ino != backing.identity.inode
-                {
-                    return Ok(false);
-                }
-                Ok(kache_fs::export_file_handle(expected)?.handle == backing.handle)
+                backing.matches_expected(expected)
             };
             if !expected_matches()? {
                 return Err(ExternalTargetAdoptionError::Changed {
@@ -5686,7 +5899,11 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             for adoption in adoptions {
                 let overlaps = backing.path.starts_with(&adoption.backing_path)
                     || adoption.backing_path.starts_with(&backing.path);
-                if adoption.identity.device != backing.identity.device {
+                if !adoption_may_share_backing_filesystem(
+                    &adoption,
+                    backing.identity.device,
+                    backing.btrfs_fsid,
+                ) {
                     if overlaps {
                         return Err(ExternalTargetAdoptionError::Overlap {
                             path: backing.path.clone(),
@@ -5712,14 +5929,19 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                         existing: adoption.backing_path,
                     });
                 }
-                let same_mount = kache_fs::unique_mount_id(&backing.file)
-                    .context("identifying backing mount")?
-                    == kache_fs::unique_mount_id(&file).context("identifying adopted mount")?;
-                if !same_mount {
-                    return Err(ExternalTargetAdoptionError::IncompatibleMount {
-                        path: backing.path.clone(),
-                        existing: adoption.backing_path,
-                    });
+                let current_device = kache_fs::handle_identity(&file)
+                    .context("identifying adopted backing")?
+                    .dev;
+                if current_device == backing.identity.device {
+                    let same_mount = kache_fs::unique_mount_id(&backing.file)
+                        .context("identifying backing mount")?
+                        == kache_fs::unique_mount_id(&file).context("identifying adopted mount")?;
+                    if !same_mount {
+                        return Err(ExternalTargetAdoptionError::IncompatibleMount {
+                            path: backing.path.clone(),
+                            existing: adoption.backing_path,
+                        });
+                    }
                 }
                 pinned.push((adoption, file));
             }
@@ -5731,12 +5953,16 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             db.revalidate()?;
             transaction.execute(
                 "INSERT INTO external_target_adoptions
-                 (backing_path, device, inode, handle_type, handle_bytes, adopted_at, consent_revision)
-                 VALUES (?1, ?2, ?3, ?4, ?5, unixepoch(), ?6)",
+                 (backing_path, device, inode, handle_type, handle_bytes, btrfs_fsid, adopted_at, consent_revision)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(), ?7)",
                 params![
                     backing.path.to_str().context("invalid backing path")?,
-                    backing.identity.device.to_string(), backing.identity.inode.to_string(),
-                    backing.handle.handle_type, &backing.handle.bytes, EXTERNAL_TARGET_CONSENT_REVISION,
+                    backing.identity.device.to_string(),
+                    backing.identity.inode.to_string(),
+                    backing.handle.handle_type,
+                    &backing.handle.bytes,
+                    backing.btrfs_fsid.as_ref().map(<[u8; 16]>::as_slice),
+                    EXTERNAL_TARGET_CONSENT_REVISION,
                 ],
             )?;
             let id = transaction.last_insert_rowid();
@@ -5767,6 +5993,164 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (path, external_target_roots, expected, after_write);
+            Err(ExternalTargetAdoptionError::Storage(anyhow::anyhow!(
+                "external target adoption requires Linux file handles"
+            )))
+        }
+    }
+
+    /// Refresh an existing adoption at `path` against a freshly pinned directory.
+    ///
+    /// Looks up the exact canonical backing path without creating new consent.
+    /// When `apply` is `false`, inspects the inventory read-only and returns
+    /// the adoption record that would result without writing or migrating the
+    /// database. When `apply` is `true`, updates the stored observed device and
+    /// captures `btrfs_fsid` for legacy Btrfs rows whose generation-bearing
+    /// handle and inode match the pinned, user-owned backing, preserving `id`,
+    /// `adopted_at`, and `consent_revision`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExternalTargetAdoptionError::Changed`] if `path` no longer
+    /// matches `expected` or changes during the call, fails closed if an
+    /// existing record at `path` does not match the pinned backing identity,
+    /// and reports inventory, ownership, or platform failures.
+    pub fn refresh_external_target_adoption_pinned(
+        &self,
+        path: &Path,
+        expected: &fs::File,
+        apply: bool,
+    ) -> ExternalTargetAdoptionResult<Option<ExternalTargetAdoption>> {
+        if apply {
+            self.refuse_write("refresh an external target adoption")?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let backing = AdoptionBacking::open(path)?;
+            if !backing.matches_expected(expected)? {
+                return Err(ExternalTargetAdoptionError::Changed {
+                    path: path.to_path_buf(),
+                });
+            }
+            let Some(db) = open_external_target_inventory_mode(
+                &self.external_inventory_directory(false)?,
+                apply,
+                false,
+                || {},
+            )?
+            else {
+                return Ok(None);
+            };
+            if !apply {
+                let generation: i64 =
+                    db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+                if generation < 3 {
+                    db.revalidate()?;
+                    return Ok(None);
+                }
+                let matches: Vec<_> = inventory_adoptions(&db)?
+                    .into_iter()
+                    .filter(|adoption| adoption.backing_path == backing.path)
+                    .collect();
+                let adoption = match matches.as_slice() {
+                    [] => {
+                        db.revalidate()?;
+                        return Ok(None);
+                    }
+                    [adoption] => adoption,
+                    _ => {
+                        return Err(anyhow::anyhow!(
+                            "multiple adoptions match {}",
+                            backing.path.display()
+                        )
+                        .into());
+                    }
+                };
+                let decision = evaluate_adoption_refresh(adoption, &backing.observed_identity())?;
+                if !backing.unchanged() || !backing.matches_expected(expected)? {
+                    return Err(ExternalTargetAdoptionError::Changed {
+                        path: path.to_path_buf(),
+                    });
+                }
+                db.revalidate()?;
+                let result = match decision {
+                    RefreshDecision::Unchanged(adoption) | RefreshDecision::Update(adoption) => {
+                        adoption
+                    }
+                };
+                return Ok(Some(result));
+            }
+            let transaction = rusqlite::Transaction::new_unchecked(
+                &db.db,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let matches: Vec<_> = inventory_adoptions(&transaction)?
+                .into_iter()
+                .filter(|adoption| adoption.backing_path == backing.path)
+                .collect();
+            let adoption = match matches.as_slice() {
+                [] => {
+                    db.revalidate()?;
+                    return Ok(None);
+                }
+                [adoption] => adoption,
+                _ => {
+                    return Err(anyhow::anyhow!(
+                        "multiple adoptions match {}",
+                        backing.path.display()
+                    )
+                    .into());
+                }
+            };
+            let decision = evaluate_adoption_refresh(adoption, &backing.observed_identity())?;
+            if !backing.unchanged() || !backing.matches_expected(expected)? {
+                return Err(ExternalTargetAdoptionError::Changed {
+                    path: path.to_path_buf(),
+                });
+            }
+            let result = match decision {
+                RefreshDecision::Unchanged(adoption) => {
+                    db.revalidate()?;
+                    adoption
+                }
+                RefreshDecision::Update(refreshed) => {
+                    db.revalidate()?;
+                    let updated = transaction.execute(
+                        "UPDATE external_target_adoptions
+                         SET device = ?1, btrfs_fsid = ?2
+                         WHERE id = ?3",
+                        params![
+                            refreshed.identity.device.to_string(),
+                            refreshed.btrfs_fsid.as_ref().map(<[u8; 16]>::as_slice),
+                            refreshed.id,
+                        ],
+                    )?;
+                    if updated != 1 {
+                        return Err(anyhow::anyhow!(
+                            "adoption {} disappeared during refresh",
+                            refreshed.id
+                        )
+                        .into());
+                    }
+                    let stored = inventory_adoptions(&transaction)?
+                        .into_iter()
+                        .find(|row| row.id == refreshed.id)
+                        .context("refreshed adoption was not stored")?;
+                    if !backing.unchanged() || !backing.matches_expected(expected)? {
+                        return Err(ExternalTargetAdoptionError::Changed {
+                            path: path.to_path_buf(),
+                        });
+                    }
+                    db.revalidate()?;
+                    transaction.commit()?;
+                    stored
+                }
+            };
+            Ok(Some(result))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (path, expected, apply);
             Err(ExternalTargetAdoptionError::Storage(anyhow::anyhow!(
                 "external target adoption requires Linux file handles"
             )))
@@ -5831,11 +6215,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 &db.db,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            let observed = backing.observed_identity();
             let matches: Vec<_> = inventory_adoptions(&transaction)?
                 .into_iter()
-                .filter(|adoption| {
-                    adoption.identity == backing.identity && adoption.handle == backing.handle
-                })
+                .filter(|adoption| adoption_identity_matches_observed(adoption, &observed))
                 .collect();
             let [adoption] = matches.as_slice() else {
                 if matches.is_empty() {

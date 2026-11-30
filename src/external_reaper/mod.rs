@@ -132,7 +132,6 @@ mod linux {
             );
             ensure!(!window.is_zero(), "empty idle window");
             let store = Store::open(config)?;
-            let mut seen = HashSet::new();
             let mut adoptions = store.list_adoptions()?;
             state.rotate_adoptions(
                 &mut adoptions,
@@ -142,9 +141,6 @@ mod linux {
                 .into_iter()
                 .take(config.external_target_reap_max_per_pass as usize)
             {
-                if !seen.insert((adoption.identity.device, adoption.identity.inode)) {
-                    continue;
-                }
                 match reap_adoption(config, &store, &adoption, window, state) {
                     Ok((path, Some(entries))) => {
                         tracing::info!(target = %path.display(), entries, "external target reaped")

@@ -5,26 +5,118 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     process::Command,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BtrfsObjectId {
+    pub fsid: [u8; 16],
+    pub handle_type: i32,
+    pub handle: Vec<u8>,
+}
+
+impl BtrfsObjectId {
+    pub(crate) fn digest(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"kache-btrfs-object-v1\0");
+        hasher.update(&self.fsid);
+        hasher.update(&self.handle_type.to_le_bytes());
+        hasher.update(&(self.handle.len() as u64).to_le_bytes());
+        hasher.update(&self.handle);
+        hasher.finalize().to_hex().to_string()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ObjectId {
     pub device: u64,
     pub inode: u64,
     pub uid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btrfs: Option<BtrfsObjectId>,
 }
 impl ObjectId {
-    pub fn read(path: &Path) -> Result<Self> {
-        let m = fs::symlink_metadata(path)?;
-        ensure!(m.is_dir(), "not an ordinary directory: {}", path.display());
+    pub fn from_file(file: &fs::File) -> Result<Self> {
+        let m = file.metadata()?;
+        ensure!(m.is_dir(), "not an ordinary directory");
+        #[cfg(target_os = "linux")]
+        let btrfs = match kache_fs::btrfs_fsid(file)? {
+            Some(fsid) => match kache_fs::export_file_handle(file) {
+                Ok(exported) if !exported.handle.bytes.is_empty() => Some(BtrfsObjectId {
+                    fsid,
+                    handle_type: exported.handle.handle_type,
+                    handle: exported.handle.bytes,
+                }),
+                Ok(_) => None,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::Unsupported
+                        || matches!(
+                            err.raw_os_error(),
+                            Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EPERM)
+                        ) =>
+                {
+                    None
+                }
+                Err(err) => return Err(err.into()),
+            },
+            None => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let btrfs = None;
         Ok(Self {
             device: m.dev(),
             inode: m.ino(),
             uid: m.uid(),
+            btrfs,
         })
+    }
+
+    pub fn read(path: &Path) -> Result<Self> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(path)
+            .with_context(|| format!("not an ordinary directory: {}", path.display()))?;
+        Self::from_file(&file)
+    }
+
+    pub(crate) fn same_object(&self, other: &Self) -> bool {
+        match (&self.btrfs, &other.btrfs) {
+            (Some(a), Some(b)) => a == b && self.uid == other.uid,
+            _ => self.device == other.device && self.inode == other.inode && self.uid == other.uid,
+        }
+    }
+
+    pub(crate) fn repair_matches(&self, current: &Self) -> bool {
+        match (&self.btrfs, &current.btrfs) {
+            (Some(a), Some(b)) => a == b && self.uid == current.uid,
+            (Some(_), None) => false,
+            (None, Some(_)) => self.inode == current.inode && self.uid == current.uid,
+            (None, None) => {
+                self.device == current.device
+                    && self.inode == current.inode
+                    && self.uid == current.uid
+            }
+        }
+    }
+
+    pub(crate) fn local_namespace_component(&self) -> String {
+        if let Some(btrfs) = &self.btrfs {
+            let digest = btrfs.digest();
+            format!("btrfs-{}", &digest[..32])
+        } else {
+            format!("{}-{}", self.device, self.inode)
+        }
+    }
+
+    fn key_component(&self) -> String {
+        if let Some(btrfs) = &self.btrfs {
+            format!("btrfs-{}", btrfs.digest())
+        } else {
+            format!("{}:{}", self.device, self.inode)
+        }
     }
 }
 fn uid() -> u32 {
@@ -69,39 +161,23 @@ pub(crate) fn checked_path(path: &Path, owned: bool) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
-    if path.exists() && owned {
-        ensure!(
-            ObjectId::read(path)?.uid == uid(),
-            "foreign directory owner"
-        );
+    if owned {
+        match fs::symlink_metadata(path) {
+            Ok(m) => {
+                ensure!(m.is_dir(), "not an ordinary directory: {}", path.display());
+                ensure!(m.uid() == uid(), "foreign directory owner");
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn btrfs_fsid(path: &Path) -> Result<Option<[u8; 16]>> {
-    use std::os::fd::AsRawFd;
     let file = fs::File::open(path)?;
-    // linux/btrfs.h: FS_INFO is a 1 KiB aligned structure with fsid at byte 16.
-    let mut info = [0u64; 128];
-    let result = unsafe {
-        libc::ioctl(
-            file.as_raw_fd(),
-            libc::_IOR::<[u64; 128]>(0x94, 31),
-            info.as_mut_ptr(),
-        )
-    };
-    if result < 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ENOTTY) {
-            return Ok(None);
-        }
-        return Err(error.into());
-    }
-    let mut fsid = [0; 16];
-    fsid[..8].copy_from_slice(&info[2].to_ne_bytes());
-    fsid[8..].copy_from_slice(&info[3].to_ne_bytes());
-    Ok(Some(fsid))
+    Ok(kache_fs::btrfs_fsid(&file)?)
 }
 
 #[cfg(target_os = "linux")]
@@ -256,14 +332,26 @@ pub(crate) struct Consumer {
 }
 impl Consumer {
     pub fn key(&self) -> String {
+        if self.common.btrfs.is_none()
+            && self.worktree.btrfs.is_none()
+            && self.workspace.btrfs.is_none()
+        {
+            return format!(
+                "{}:{}:{}:{}:{}:{}:{}",
+                self.common.device,
+                self.common.inode,
+                self.worktree.device,
+                self.worktree.inode,
+                self.workspace.device,
+                self.workspace.inode,
+                self.workspace.uid
+            );
+        }
         format!(
-            "{}:{}:{}:{}:{}:{}:{}",
-            self.common.device,
-            self.common.inode,
-            self.worktree.device,
-            self.worktree.inode,
-            self.workspace.device,
-            self.workspace.inode,
+            "btrfs:{}:{}:{}:{}",
+            self.common.key_component(),
+            self.worktree.key_component(),
+            self.workspace.key_component(),
             self.workspace.uid
         )
     }
@@ -404,55 +492,73 @@ pub(crate) fn plan_with_intents(
         "workspace outside approved source roots"
     );
     let top = git(&workspace, env, &["rev-parse", "--show-toplevel"])?;
-    let (top, common, provenance, owner, repo, branch) = if let Some(top) = top {
-        let top = PathBuf::from(top);
-        let common = PathBuf::from(
-            git(
+    let (top, workspace_id, worktree_id, common_id, provenance, owner, repo, branch) =
+        if let Some(top) = top {
+            let top = PathBuf::from(top);
+            let common = PathBuf::from(
+                git(
+                    &workspace,
+                    env,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                )?
+                .context("Git common directory unavailable")?,
+            );
+            checked_path(&top, true)?;
+            checked_path(&common, true)?;
+            let workspace_id = ObjectId::read(&workspace)?;
+            let worktree_id = if top == workspace {
+                workspace_id.clone()
+            } else {
+                ObjectId::read(&top)?
+            };
+            let common_id = ObjectId::read(&common)?;
+            let remote = git(&workspace, env, &["config", "--get", "remote.origin.url"])?;
+            let (provenance, owner, repo) = match remote {
+                Some(remote) => {
+                    let (host, owner, repo) = remote_namespace(&remote)?;
+                    (format!("{host}/{owner}/{repo}"), owner, repo)
+                }
+                None => {
+                    let name = common_id.local_namespace_component();
+                    (format!("local:{name}"), "local".into(), name)
+                }
+            };
+            let branch = match git(
                 &workspace,
                 env,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )?
-            .context("Git common directory unavailable")?,
-        );
-        let remote = git(&workspace, env, &["config", "--get", "remote.origin.url"])?;
-        let (provenance, owner, repo) = match remote {
-            Some(remote) => {
-                let (host, owner, repo) = remote_namespace(&remote)?;
-                (format!("{host}/{owner}/{repo}"), owner, repo)
-            }
-            None => {
-                let id = ObjectId::read(&common)?;
-                let name = format!("{}-{}", id.device, id.inode);
-                (format!("local:{name}"), "local".into(), name)
-            }
+                &["symbolic-ref", "--quiet", "--short", "HEAD"],
+            )? {
+                Some(branch) => branch,
+                None => format!(
+                    "detached-{}",
+                    git(&workspace, env, &["rev-parse", "--verify", "HEAD"])?
+                        .context("Git HEAD unavailable")?
+                ),
+            };
+            (
+                top,
+                workspace_id,
+                worktree_id,
+                common_id,
+                provenance,
+                owner,
+                repo,
+                branch,
+            )
+        } else {
+            let workspace_id = ObjectId::read(&workspace)?;
+            let name = workspace_id.local_namespace_component();
+            (
+                workspace.clone(),
+                workspace_id.clone(),
+                workspace_id.clone(),
+                workspace_id,
+                format!("path:{name}"),
+                "local".into(),
+                name,
+                "path".into(),
+            )
         };
-        let branch = match git(
-            &workspace,
-            env,
-            &["symbolic-ref", "--quiet", "--short", "HEAD"],
-        )? {
-            Some(branch) => branch,
-            None => format!(
-                "detached-{}",
-                git(&workspace, env, &["rev-parse", "--verify", "HEAD"])?
-                    .context("Git HEAD unavailable")?
-            ),
-        };
-        (top, common, provenance, owner, repo, branch)
-    } else {
-        let id = ObjectId::read(&workspace)?;
-        let name = format!("{}-{}", id.device, id.inode);
-        (
-            workspace.clone(),
-            workspace.clone(),
-            format!("path:{name}"),
-            "local".into(),
-            name,
-            "path".into(),
-        )
-    };
-    checked_path(&top, true)?;
-    checked_path(&common, true)?;
     let mut namespace = PathBuf::from(owner).join(repo);
     let workspace_suffix = workspace.strip_prefix(&top)?.to_owned();
     if !workspace_suffix.as_os_str().is_empty() {
@@ -469,9 +575,9 @@ pub(crate) fn plan_with_intents(
         namespace.push(component(part)?);
     }
     let mut consumer = Consumer {
-        workspace: ObjectId::read(&workspace)?,
-        worktree: ObjectId::read(&top)?,
-        common: ObjectId::read(&common)?,
+        workspace: workspace_id,
+        worktree: worktree_id,
+        common: common_id,
         path: workspace.clone(),
         workspace_suffix,
         provenance,
@@ -483,13 +589,27 @@ pub(crate) fn plan_with_intents(
         orphaned_since_unix: None,
     };
     let self_key = consumer.key();
-    for other in consumers {
+    let namespace_prefix: PathBuf = consumer
+        .namespace
+        .components()
+        .take(branch_start + 1)
+        .collect();
+    let active_related: Vec<&Consumer> = consumers
+        .iter()
+        .filter(|other| {
+            let a = &consumer.namespace;
+            let b = &other.namespace;
+            a == b || a.starts_with(b) || b.starts_with(a) || b.starts_with(&namespace_prefix)
+        })
+        .filter(|other| !super::reconcile::is_positively_removed(policy, other, env))
+        .collect();
+    for other in &active_related {
         let a = &consumer.namespace;
         let b = &other.namespace;
         if a == b {
             ensure!(
                 consumer.provenance == other.provenance
-                    && consumer.common == other.common
+                    && other.common.same_object(&consumer.common)
                     && consumer.workspace_suffix == other.workspace_suffix,
                 "incompatible workspace/repository/remote sharing"
             );
@@ -546,18 +666,25 @@ pub(crate) fn plan_with_intents(
         !source.starts_with(&backing) && !backing.starts_with(&source),
         "source and backing overlap"
     );
-    if policy.target_root().exists() {
-        ensure!(
-            ObjectId::read(&policy.target_root())?.device == mount.device,
-            "nested mount at target root"
-        );
+    match fs::symlink_metadata(&policy.target_root()) {
+        Ok(m) => {
+            ensure!(
+                m.is_dir(),
+                "not an ordinary directory: {}",
+                policy.target_root().display()
+            );
+            ensure!(m.dev() == mount.device, "nested mount at target root");
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     consumer.backing_identity = backing
         .exists()
         .then(|| ObjectId::read(&backing))
         .transpose()?;
-    let matching: Vec<_> = consumers
+    let matching: Vec<_> = active_related
         .iter()
+        .copied()
         .filter(|c| c.namespace == consumer.namespace)
         .collect();
     let matching_intent = intents.iter().any(|intent| {
@@ -568,9 +695,11 @@ pub(crate) fn plan_with_intents(
     let self_linked =
         operation == Operation::Provision && existing_link.as_deref() == Some(backing.as_path());
     ensure!(
-        matching.iter().all(
-            |c| c.backing_identity.is_none() || c.backing_identity == consumer.backing_identity
-        ),
+        matching.iter().all(|c| match (&c.backing_identity, &consumer.backing_identity) {
+            (None, _) => true,
+            (Some(recorded), Some(current)) => recorded.same_object(current),
+            (Some(_), None) => false,
+        }),
         "backing identity changed"
     );
     ensure!(
@@ -584,22 +713,30 @@ pub(crate) fn plan_with_intents(
     let mut parent = policy.target_root();
     for (idx, part) in consumer.namespace.components().enumerate() {
         parent.push(part);
-        if parent.exists() {
-            ensure!(
-                ObjectId::read(&parent)?.device == mount.device,
-                "nested mount in backing namespace"
-            );
-            if idx >= branch_start {
-                let rel = parent.strip_prefix(policy.target_root()).unwrap();
-                let known_consumer = consumers.iter().any(|c| c.namespace.starts_with(rel));
-                let known_intent = intents
-                    .iter()
-                    .any(|i| i.consumer.namespace.starts_with(rel));
+        match fs::symlink_metadata(&parent) {
+            Ok(m) => {
                 ensure!(
-                    known_consumer || known_intent || self_linked,
-                    "unregistered backing namespace"
+                    m.is_dir(),
+                    "not an ordinary directory: {}",
+                    parent.display()
                 );
+                ensure!(m.dev() == mount.device, "nested mount in backing namespace");
+                if idx >= branch_start {
+                    let rel = parent.strip_prefix(policy.target_root()).unwrap();
+                    let known_consumer = active_related
+                        .iter()
+                        .any(|c| c.namespace.starts_with(rel));
+                    let known_intent = intents
+                        .iter()
+                        .any(|i| i.consumer.namespace.starts_with(rel));
+                    ensure!(
+                        known_consumer || known_intent || self_linked,
+                        "unregistered backing namespace"
+                    );
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
     if operation == Operation::Absorb && backing.exists() {

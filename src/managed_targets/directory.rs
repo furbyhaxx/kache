@@ -79,12 +79,7 @@ impl Directory {
     }
 
     pub fn identity(&self) -> Result<ObjectId> {
-        let m = self.file.metadata()?;
-        Ok(ObjectId {
-            device: m.dev(),
-            inode: m.ino(),
-            uid: m.uid(),
-        })
+        ObjectId::from_file(&self.file)
     }
 
     pub fn check(&self, owned: bool, device: Option<u64>) -> Result<()> {
@@ -243,7 +238,7 @@ impl Directory {
         consumer_key: &str,
         workspace_path: &Path,
     ) -> Result<()> {
-        let device = self.identity()?.device;
+        let device = self.file.metadata()?.dev();
         let usage = self.create_child(".usage".as_ref(), device)?;
         usage.check(true, Some(device))?;
         let digest = blake3::hash(consumer_key.as_bytes()).to_hex();
@@ -285,7 +280,7 @@ impl Directory {
         let Ok(usage) = self.child(".usage".as_ref()) else {
             return Ok(());
         };
-        let device = self.identity()?.device;
+        let device = self.file.metadata()?.dev();
         usage.check(true, Some(device))?;
         let digest = blake3::hash(consumer_key.as_bytes()).to_hex();
         let entry_name = name(digest.as_str().as_ref())?;
@@ -310,6 +305,10 @@ mod tests {
     fn publication_never_overwrites_and_checks_entry_names() {
         let root = tempfile::tempdir().unwrap();
         let directory = Directory::open(root.path()).unwrap();
+        assert_eq!(
+            directory.identity().unwrap(),
+            ObjectId::read(root.path()).unwrap()
+        );
         let device = directory.identity().unwrap().device;
         let backing = directory.create_child("backing".as_ref(), device).unwrap();
         directory.publish_link("target".as_ref(), &backing).unwrap();

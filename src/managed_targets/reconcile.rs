@@ -169,8 +169,11 @@ fn classify_consumer(
                     reason: "failed to read workspace identity".into(),
                 };
             };
-            if id != consumer.workspace {
-                return ConsumerState::Removed;
+            if !consumer.workspace.same_object(&id) {
+                return ConsumerState::Unknown {
+                    reason: "workspace identity mismatch at accessible path; repair or re-provision to refresh"
+                        .into(),
+                };
             }
             let target_link = consumer.path.join("target");
             let expected_backing = policy.target_root().join(&consumer.namespace);
@@ -214,7 +217,7 @@ fn classify_consumer(
                 && let Some(worktrees) = git_worktrees(parent, env)
                 && worktrees.iter().any(|wt| {
                     let candidate = wt.join(&consumer.workspace_suffix);
-                    ObjectId::read(&candidate).is_ok_and(|id| id == consumer.workspace)
+                    ObjectId::read(&candidate).is_ok_and(|id| consumer.workspace.same_object(&id))
                 })
             {
                 return ConsumerState::Unknown {
@@ -227,6 +230,18 @@ fn classify_consumer(
             reason: format!("workspace path inaccessible: {err}"),
         },
     }
+}
+
+/// Return `true` only when the consumer has positively disappeared from disk.
+pub(crate) fn is_positively_removed(
+    policy: &ManagedStorage,
+    consumer: &Consumer,
+    env: &BTreeMap<OsString, OsString>,
+) -> bool {
+    matches!(
+        classify_consumer(policy, consumer, env),
+        ConsumerState::Removed
+    )
 }
 
 /// Reconcile registered consumers and evaluate per-backing lifecycle eligibility.
@@ -276,7 +291,8 @@ pub(crate) fn reconcile(
                     }
                 }
                 ConsumerState::Unknown { .. } => {
-                    // Never mark an unknown/inaccessible consumer as orphaned.
+                    // Never mark an unknown/inaccessible consumer as orphaned; clear any stale timer.
+                    entry.orphaned_since_unix = None;
                 }
             }
         }
@@ -874,5 +890,146 @@ mod tests {
         assert_eq!(unknown.backings[0].class, LifecycleClass::Unknown);
         assert!(!unknown.backings[0].eligible_for_reap);
         assert!(unknown.backings[0].reason.contains("unknown"));
+    }
+
+    #[test]
+    fn legacy_device_mismatch_at_accessible_path_is_unknown_and_clears_orphan_timer() {
+        let f = ReconcileFixture::new();
+        let repo = f.init_repo("legacy-reboot", "dev");
+        let reg = f.registry();
+        let cargo = Path::new(env!("CARGO"));
+        let cargo_home = f.root.path().join("cargo-home");
+
+        provision(
+            &f.policy,
+            &reg,
+            &repo,
+            cargo,
+            &cargo_home,
+            &f.env,
+            ProvisionOptions::default(),
+            |_, _| Ok(40),
+        )
+        .unwrap();
+
+        // Simulate a legacy pre-Btrfs-identity record whose st_dev changed across reboot
+        // and had a stale orphan timer recorded previously.
+        let mut legacy_key = String::new();
+        let mut namespace = PathBuf::new();
+        reg.update(|inv| {
+            let (_, mut consumer) = inv.consumers.pop_first().unwrap();
+            consumer.workspace.btrfs = None;
+            consumer.worktree.btrfs = None;
+            consumer.common.btrfs = None;
+            consumer.workspace.device = consumer.workspace.device.wrapping_add(1);
+            consumer.orphaned_since_unix = Some(1_000);
+            legacy_key = consumer.key();
+            namespace = consumer.namespace.clone();
+            inv.consumers.insert(legacy_key.clone(), consumer);
+            Ok(())
+        })
+        .unwrap();
+
+        let backing = f.policy.target_root().join(&namespace);
+        Directory::open(&backing)
+            .unwrap()
+            .publish_usage_projection(&legacy_key, &repo)
+            .unwrap();
+        let usage_link = backing
+            .join(".usage")
+            .join(blake3::hash(legacy_key.as_bytes()).to_hex().as_str());
+        assert!(fs::symlink_metadata(&usage_link).is_ok());
+
+        let consumer = reg.read().unwrap().consumers.get(&legacy_key).unwrap().clone();
+        assert!(!is_positively_removed(&f.policy, &consumer, &f.env));
+
+        let report = reconcile(
+            &f.policy,
+            &reg,
+            LifecyclePolicy::default(),
+            &f.env,
+            99_999,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.stale_usage_links_pruned, 0);
+        assert!(matches!(
+            report.consumers[0].state,
+            ConsumerState::Unknown { .. }
+        ));
+        assert_eq!(report.consumers[0].orphaned_since_unix, None);
+        assert_eq!(report.backings[0].class, LifecycleClass::Unknown);
+        assert!(!report.backings[0].eligible_for_reap);
+        // Stored orphan timer was cleared and usage projection was left untouched.
+        assert_eq!(
+            reg.read()
+                .unwrap()
+                .consumers
+                .get(&legacy_key)
+                .unwrap()
+                .orphaned_since_unix,
+            None
+        );
+        assert!(fs::symlink_metadata(&usage_link).is_ok());
+    }
+
+    #[test]
+    fn stable_btrfs_device_turnover_stays_live_in_reconcile() {
+        let f = ReconcileFixture::new();
+        let repo = f.init_repo("btrfs-reboot", "dev");
+        let reg = f.registry();
+        let cargo = Path::new(env!("CARGO"));
+        let cargo_home = f.root.path().join("cargo-home");
+
+        provision(
+            &f.policy,
+            &reg,
+            &repo,
+            cargo,
+            &cargo_home,
+            &f.env,
+            ProvisionOptions::default(),
+            |_, _| Ok(41),
+        )
+        .unwrap();
+
+        let live_id = ObjectId::read(&repo).unwrap();
+        if live_id.btrfs.is_none() {
+            // Non-Btrfs test mount: verify positive removal helper distinguishes removed vs live.
+            let consumer = reg.read().unwrap().consumers.values().next().unwrap().clone();
+            assert!(!is_positively_removed(&f.policy, &consumer, &f.env));
+            fs::remove_dir_all(&repo).unwrap();
+            assert!(is_positively_removed(&f.policy, &consumer, &f.env));
+            return;
+        }
+
+        // Simulate Btrfs st_dev renumbering on a stable Btrfs record; key and Live state survive.
+        reg.update(|inv| {
+            for consumer in inv.consumers.values_mut() {
+                let before_key = consumer.key();
+                consumer.workspace.device = consumer.workspace.device.wrapping_add(1);
+                consumer.worktree.device = consumer.worktree.device.wrapping_add(1);
+                consumer.common.device = consumer.common.device.wrapping_add(1);
+                if let Some(backing) = consumer.backing_identity.as_mut() {
+                    backing.device = backing.device.wrapping_add(1);
+                }
+                assert_eq!(consumer.key(), before_key);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let report = reconcile(
+            &f.policy,
+            &reg,
+            LifecyclePolicy::default(),
+            &f.env,
+            5_000,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.consumers[0].state, ConsumerState::Live);
+        assert_eq!(report.backings[0].class, LifecycleClass::Ordinary);
+        assert_eq!(report.backings[0].live_consumers, 1);
     }
 }

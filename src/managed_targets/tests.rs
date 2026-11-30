@@ -542,3 +542,182 @@ fn rejects_ambiguous_mount_and_unsafe_path_tail() {
         .is_err()
     );
 }
+
+#[test]
+fn stable_btrfs_identity_key_namespace_and_matching_survive_device_turnover() {
+    let stable = |device: u64, handle: &[u8], uid: u32| ObjectId {
+        device,
+        inode: 256,
+        uid,
+        btrfs: Some(BtrfsObjectId {
+            fsid: [0x11; 16],
+            handle_type: 77,
+            handle: handle.to_vec(),
+        }),
+    };
+    let legacy = |device: u64, inode: u64, uid: u32| ObjectId {
+        device,
+        inode,
+        uid,
+        btrfs: None,
+    };
+
+    let before = stable(40, &[1, 2, 3, 4], 1000);
+    let after = stable(52, &[1, 2, 3, 4], 1000);
+    let other_handle = stable(52, &[1, 2, 3, 5], 1000);
+    let other_uid = stable(52, &[1, 2, 3, 4], 1001);
+    let legacy_before = legacy(40, 256, 1000);
+    let legacy_same_dev = legacy(40, 256, 1000);
+    let legacy_after = legacy(52, 256, 1000);
+
+    // Strict Eq catches live device change; same_object survives Btrfs device turnover.
+    assert_ne!(before, after);
+    assert!(before.same_object(&after));
+    assert!(!before.same_object(&other_handle));
+    assert!(!before.same_object(&other_uid));
+
+    // Legacy fallback requires raw dev+inode+uid for normal registry comparisons.
+    assert!(legacy_before.same_object(&legacy_same_dev));
+    assert!(legacy_before.same_object(&before));
+    assert!(!legacy_before.same_object(&after));
+    assert!(!legacy_before.same_object(&legacy_after));
+
+    // Repair allows legacy -> known Btrfs when inode+uid match across device turnover,
+    // rejects non-Btrfs device turnover, and requires same_object for stable records.
+    assert!(legacy_before.repair_matches(&after));
+    assert!(!legacy_before.repair_matches(&other_uid));
+    assert!(!legacy_before.repair_matches(&legacy_after));
+    assert!(legacy_before.repair_matches(&legacy_same_dev));
+    assert!(before.repair_matches(&after));
+    assert!(!before.repair_matches(&other_handle));
+    assert!(!before.repair_matches(&legacy_before));
+
+    // Local namespace components survive Btrfs device turnover; legacy stays numeric.
+    assert_eq!(
+        before.local_namespace_component(),
+        after.local_namespace_component()
+    );
+    assert!(before.local_namespace_component().starts_with("btrfs-"));
+    assert_eq!(legacy_before.local_namespace_component(), "40-256");
+
+    // Consumer::key stays legacy for legacy rows and stable across device turnover for Btrfs.
+    let make_consumer = |ws: ObjectId, wt: ObjectId, common: ObjectId| Consumer {
+        workspace: ws,
+        worktree: wt,
+        common,
+        path: "/projects/app".into(),
+        workspace_suffix: "".into(),
+        provenance: "example.org/owner/repo".into(),
+        namespace: "owner/repo/dev".into(),
+        backing_identity: None,
+        adoption_id: None,
+        ephemeral: false,
+        last_seen_unix: None,
+        orphaned_since_unix: None,
+    };
+    let legacy_consumer = make_consumer(
+        legacy(40, 10, 1000),
+        legacy(40, 11, 1000),
+        legacy(40, 12, 1000),
+    );
+    assert_eq!(legacy_consumer.key(), "40:12:40:11:40:10:1000");
+
+    let btrfs_before = make_consumer(
+        stable(40, &[10], 1000),
+        stable(40, &[11], 1000),
+        stable(40, &[12], 1000),
+    );
+    let btrfs_after = make_consumer(
+        stable(52, &[10], 1000),
+        stable(52, &[11], 1000),
+        stable(52, &[12], 1000),
+    );
+    assert_eq!(btrfs_before.key(), btrfs_after.key());
+    assert!(btrfs_before.key().starts_with("btrfs:"));
+}
+
+#[test]
+fn positively_removed_consumer_does_not_block_fresh_empty_namespace_while_live_and_unknown_do() {
+    let f = Fixture::new();
+    f.init();
+    let original = f.ready();
+
+    // Create a second independent clone with the same remote and branch at `moved`.
+    let clone_b = f.root.path().join("moved");
+    fs::create_dir_all(clone_b.join("src")).unwrap();
+    fs::copy(f.repo().join("Cargo.toml"), clone_b.join("Cargo.toml")).unwrap();
+    fs::write(clone_b.join("src/lib.rs"), "").unwrap();
+    for args in [
+        vec!["init", "-b", "feat/app"],
+        vec![
+            "remote",
+            "add",
+            "origin",
+            "https://example.org/owner/repo.git",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .env_clear()
+                .envs(&f.env)
+                .current_dir(&clone_b)
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(&args)
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "{args:?}"
+        );
+    }
+
+    let plan_clone_b = |consumers: &[Consumer]| {
+        plan(
+            &f.policy,
+            &clone_b,
+            Path::new(env!("CARGO")),
+            &f.root.path().join("cargo-home"),
+            &f.env,
+            Operation::Provision,
+            consumers,
+        )
+    };
+
+    // Live incompatible clone still blocks.
+    assert!(
+        plan_clone_b(std::slice::from_ref(&original.consumer))
+            .unwrap_err()
+            .to_string()
+            .contains("incompatible")
+    );
+
+    // Legacy device-mismatched consumer at an accessible path is Unknown and still blocks.
+    let mut unknown = original.consumer.clone();
+    unknown.workspace.btrfs = None;
+    unknown.common.btrfs = None;
+    unknown.workspace.device = unknown.workspace.device.wrapping_add(1);
+    assert!(
+        plan_clone_b(&[unknown])
+            .unwrap_err()
+            .to_string()
+            .contains("incompatible")
+    );
+
+    // Once the original workspace is positively removed and the backing does not exist,
+    // the fresh empty namespace is no longer blocked.
+    fs::remove_dir_all(f.repo()).unwrap();
+    assert!(matches!(
+        plan_clone_b(std::slice::from_ref(&original.consumer)).unwrap(),
+        Decision::Ready(_)
+    ));
+
+    // If an un-reaped backing directory still exists on disk, the planner still refuses
+    // to attach a new clone to unregistered backing data.
+    fs::create_dir_all(&original.backing).unwrap();
+    assert!(
+        plan_clone_b(std::slice::from_ref(&original.consumer))
+            .unwrap_err()
+            .to_string()
+            .contains("unregistered")
+    );
+}

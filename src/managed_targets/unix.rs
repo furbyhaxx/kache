@@ -361,6 +361,7 @@ impl Consumer {
 pub(crate) enum Operation {
     Provision,
     Absorb,
+    Linked,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Decision {
@@ -625,7 +626,7 @@ pub(crate) fn plan_with_intents(
     let (source_identity, existing_link) = match fs::symlink_metadata(&source) {
         Ok(meta) if meta.file_type().is_symlink() => {
             ensure!(
-                operation == Operation::Provision,
+                operation != Operation::Absorb,
                 "target is already a symlink"
             );
             let raw_target = fs::read_link(&source)?;
@@ -646,7 +647,7 @@ pub(crate) fn plan_with_intents(
             checked_path(&source, true)?;
             ensure!(
                 operation == Operation::Absorb,
-                "existing target requires absorb"
+                "target is a directory; run kache targets absorb",
             );
             (Some(ObjectId::read(&source)?), None)
         }
@@ -654,19 +655,25 @@ pub(crate) fn plan_with_intents(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             ensure!(
                 operation == Operation::Provision,
-                "absorb requires an existing target directory"
+                "expected an existing target for {operation:?}",
             );
             (None, None)
         }
         Err(e) => return Err(e.into()),
     };
+    if operation == Operation::Linked {
+        let link = existing_link
+            .as_ref()
+            .context("expected a target symlink")?;
+        consumer.namespace = link.strip_prefix(policy.target_root())?.to_owned();
+    }
     let backing = policy.target_root().join(&consumer.namespace);
     checked_path(&backing, true)?;
     ensure!(
         !source.starts_with(&backing) && !backing.starts_with(&source),
         "source and backing overlap"
     );
-    match fs::symlink_metadata(&policy.target_root()) {
+    match fs::symlink_metadata(policy.target_root()) {
         Ok(m) => {
             ensure!(
                 m.is_dir(),
@@ -693,13 +700,15 @@ pub(crate) fn plan_with_intents(
     // Adopting a pre-existing workspace target symlink that already points to this verified
     // user-owned backing allows seamless cutover from legacy provisioning without overwriting.
     let self_linked =
-        operation == Operation::Provision && existing_link.as_deref() == Some(backing.as_path());
+        operation != Operation::Absorb && existing_link.as_deref() == Some(backing.as_path());
     ensure!(
-        matching.iter().all(|c| match (&c.backing_identity, &consumer.backing_identity) {
-            (None, _) => true,
-            (Some(recorded), Some(current)) => recorded.same_object(current),
-            (Some(_), None) => false,
-        }),
+        matching.iter().all(
+            |c| match (&c.backing_identity, &consumer.backing_identity) {
+                (None, _) => true,
+                (Some(recorded), Some(current)) => recorded.same_object(current),
+                (Some(_), None) => false,
+            }
+        ),
         "backing identity changed"
     );
     ensure!(
@@ -723,9 +732,8 @@ pub(crate) fn plan_with_intents(
                 ensure!(m.dev() == mount.device, "nested mount in backing namespace");
                 if idx >= branch_start {
                     let rel = parent.strip_prefix(policy.target_root()).unwrap();
-                    let known_consumer = active_related
-                        .iter()
-                        .any(|c| c.namespace.starts_with(rel));
+                    let known_consumer =
+                        active_related.iter().any(|c| c.namespace.starts_with(rel));
                     let known_intent = intents
                         .iter()
                         .any(|i| i.consumer.namespace.starts_with(rel));

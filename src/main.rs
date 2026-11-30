@@ -659,6 +659,15 @@ enum TargetCommands {
         #[arg(long)]
         apply: bool,
     },
+    /// Preview or repair registered managed targets after filesystem identity changes
+    Repair {
+        /// Registered workspace path (defaults to all registered workspaces)
+        #[arg(value_name = "PATH")]
+        path: Option<PathBuf>,
+        /// Apply the verified repairs without changing target links or build output
+        #[arg(long)]
+        apply: bool,
+    },
     /// Preview eligible managed and external targets for cleanup without mutating metadata
     Reap {
         /// Preview eligible targets without deleting payload or updating observation timestamps
@@ -1357,6 +1366,9 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
             command: Some(TargetCommands::Status { apply }),
         }) => managed_targets::cli::status(&config, apply, json),
         Some(Commands::Targets {
+            command: Some(TargetCommands::Repair { path, apply }),
+        }) => managed_targets::cli::repair(&config, path.as_deref(), apply, json),
+        Some(Commands::Targets {
             command: Some(TargetCommands::Reap { dry_run }),
         }) => managed_targets::cli::reap_preview(&config, dry_run, json),
         Some(Commands::Targets {
@@ -1366,7 +1378,7 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
                     label,
                     command,
                 }),
-        }) => managed_targets::cli::lease(path.as_deref(), label.as_deref(), &command),
+        }) => managed_targets::cli::lease(&config, path.as_deref(), label.as_deref(), &command),
         Some(Commands::Targets {
             command:
                 Some(TargetCommands::Reconcile {

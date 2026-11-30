@@ -940,7 +940,13 @@ mod tests {
             .join(blake3::hash(legacy_key.as_bytes()).to_hex().as_str());
         assert!(fs::symlink_metadata(&usage_link).is_ok());
 
-        let consumer = reg.read().unwrap().consumers.get(&legacy_key).unwrap().clone();
+        let consumer = reg
+            .read()
+            .unwrap()
+            .consumers
+            .get(&legacy_key)
+            .unwrap()
+            .clone();
         assert!(!is_positively_removed(&f.policy, &consumer, &f.env));
 
         let report = reconcile(
@@ -996,7 +1002,14 @@ mod tests {
         let live_id = ObjectId::read(&repo).unwrap();
         if live_id.btrfs.is_none() {
             // Non-Btrfs test mount: verify positive removal helper distinguishes removed vs live.
-            let consumer = reg.read().unwrap().consumers.values().next().unwrap().clone();
+            let consumer = reg
+                .read()
+                .unwrap()
+                .consumers
+                .values()
+                .next()
+                .unwrap()
+                .clone();
             assert!(!is_positively_removed(&f.policy, &consumer, &f.env));
             fs::remove_dir_all(&repo).unwrap();
             assert!(is_positively_removed(&f.policy, &consumer, &f.env));

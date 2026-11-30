@@ -6838,27 +6838,7 @@ fn adoption_for_pinned_file(
     store: &Store,
     file: &std::fs::File,
 ) -> Result<Option<kache_store::ExternalTargetAdoption>> {
-    let identity = kache_fs::handle_identity(file)?;
-    let candidates: Vec<_> = store
-        .list_adoptions()?
-        .into_iter()
-        .filter(|adoption| {
-            adoption.identity.device == identity.dev && adoption.identity.inode == identity.ino
-        })
-        .collect();
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-    let handle = kache_fs::export_file_handle(file)?.handle;
-    let matches: Vec<_> = candidates
-        .into_iter()
-        .filter(|adoption| adoption.handle == handle)
-        .collect();
-    match matches.as_slice() {
-        [] => Ok(None),
-        [adoption] => Ok(Some(adoption.clone())),
-        _ => anyhow::bail!("multiple adoption records match the pinned directory"),
-    }
+    Ok(store.verify_adoption(file)?)
 }
 
 #[cfg(target_os = "linux")]
@@ -7154,14 +7134,11 @@ fn inspect_adoption_path(
 ) -> Result<bool> {
     let file = pin_target_directory(path)?;
     let identity = kache_fs::handle_identity(&file)?;
-    if identity.dev != adoption.identity.device || identity.ino != adoption.identity.inode {
-        return Ok(false);
-    }
-    let matches = kache_fs::export_file_handle(&file)?.handle == adoption.handle;
+    let matches = adoption.matches_file(&file)?;
     let reopened = pin_target_directory(path)?;
     let current = kache_fs::handle_identity(&reopened)?;
     anyhow::ensure!(current == identity, "path changed during inspection");
-    Ok(matches && kache_fs::export_file_handle(&reopened)?.handle == adoption.handle)
+    Ok(matches && adoption.matches_file(&reopened)?)
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -1079,6 +1079,19 @@ pub struct ExternalTargetAdoption {
     pub consent_revision: i64,
 }
 
+impl ExternalTargetAdoption {
+    /// Check this consent record against an open directory.
+    ///
+    /// A match is consent only. Deletion still requires live mount and idle checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory identity cannot be read.
+    pub fn matches_file(&self, file: &fs::File) -> Result<bool> {
+        adoption_matches_file(self, file)
+    }
+}
+
 /// A failure to establish, inspect, or release external-target consent.
 #[derive(Debug)]
 pub enum ExternalTargetAdoptionError {

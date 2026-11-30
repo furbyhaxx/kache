@@ -638,7 +638,10 @@ fn stable_btrfs_identity_key_namespace_and_matching_survive_device_turnover() {
 
 #[test]
 fn positively_removed_consumer_does_not_block_fresh_empty_namespace_while_live_and_unknown_do() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
+    let mount = tempfile::tempdir_in(f.root.path().parent().unwrap()).unwrap();
+    f.policy.mount = mount.path().to_path_buf();
+    f.policy.repository_roots = vec![f.root.path().to_path_buf()];
     f.init();
     let original = f.ready();
 

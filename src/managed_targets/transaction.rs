@@ -7,7 +7,7 @@
 use super::{
     directory::Directory,
     registry::Registry,
-    unix::{Decision, Operation, Plan, plan_with_intents, verify_mount},
+    unix::{Consumer, Decision, Operation, Plan, plan_with_intents, verify_mount},
 };
 use crate::config::managed_storage::{ManagedConsent, ManagedStorage};
 use anyhow::{Context, Result, ensure};
@@ -199,7 +199,11 @@ pub(crate) fn provision(
     let needs_adoption = matches!(policy.consent, ManagedConsent::VerifiedIdle { .. });
     let reusable_adoption = existing_consumer
         .as_ref()
-        .filter(|c| c.backing_identity.as_ref() == Some(&backing_id))
+        .filter(|c| {
+            c.backing_identity
+                .as_ref()
+                .is_some_and(|recorded| recorded.same_object(&backing_id))
+        })
         .and_then(|c| c.adoption_id);
 
     let adoption_result: Result<Option<i64>> = if !needs_adoption {
@@ -251,6 +255,196 @@ pub(crate) fn provision(
             })
         }
     }
+}
+
+pub(crate) fn linked_plan(
+    policy: &ManagedStorage,
+    cwd: &Path,
+    cargo: &Path,
+    cargo_home: &Path,
+    env: &BTreeMap<OsString, OsString>,
+) -> Result<Plan> {
+    let plan = match plan_with_intents(
+        policy,
+        cwd,
+        cargo,
+        cargo_home,
+        env,
+        Operation::Linked,
+        &[],
+        &[],
+    )? {
+        Decision::Ready(plan) => *plan,
+        Decision::OptOut(reason) => anyhow::bail!("workspace opted out: {reason}"),
+    };
+    ensure!(
+        plan.existing_link.as_ref() == Some(&plan.backing)
+            && plan.consumer.backing_identity.is_some(),
+        "target does not link to an existing managed backing; run kache targets provision"
+    );
+    Ok(plan)
+}
+
+pub(crate) fn pin_linked_backing(policy: &ManagedStorage, plan: &Plan) -> Result<Directory> {
+    let mount = verify_mount(policy)?;
+    ensure!(mount == plan.mount, "build mount identity changed");
+    let workspace = Directory::open(&plan.consumer.path)?;
+    workspace.check(true, None)?;
+    ensure!(
+        workspace.identity()? == plan.consumer.workspace,
+        "workspace directory identity changed"
+    );
+    let backing = Directory::open(&plan.backing)?;
+    backing.check(true, Some(mount.device))?;
+    ensure!(
+        plan.consumer.backing_identity.as_ref() == Some(&backing.identity()?),
+        "backing directory identity changed"
+    );
+    let raw = std::fs::read_link(&plan.source)?;
+    let resolved = plan.consumer.path.join(raw);
+    ensure!(
+        resolved.components().eq(plan.backing.components()),
+        "target symlink changed"
+    );
+    workspace.verify()?;
+    backing.verify()?;
+    Ok(backing)
+}
+
+pub(crate) fn same_placement(old: &Consumer, current: &Consumer) -> bool {
+    old.namespace == current.namespace
+        && old.workspace_suffix == current.workspace_suffix
+        && old.provenance == current.provenance
+}
+
+fn legacy_local_provenance_matches(old: &Consumer, current: &Consumer) -> bool {
+    for (prefix, before, after) in [
+        ("local:", &old.common, &current.common),
+        ("path:", &old.workspace, &current.workspace),
+    ] {
+        if before.btrfs.is_none()
+            && after.btrfs.is_some()
+            && old.provenance.strip_prefix(prefix)
+                == Some(before.local_namespace_component().as_str())
+            && current.provenance.strip_prefix(prefix)
+                == Some(after.local_namespace_component().as_str())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct RepairRecord {
+    pub path: PathBuf,
+    pub backing: PathBuf,
+    pub previous_key: String,
+    pub key: String,
+    pub previous_backing_device: u64,
+    pub backing_device: u64,
+    pub adoption_id: Option<i64>,
+}
+
+pub(crate) fn repair_linked_consumer(
+    policy: &ManagedStorage,
+    registry: &Registry,
+    old: &Consumer,
+    plan: Plan,
+    apply: bool,
+    mut refresh_adoption: impl FnMut(&Path, &File, bool) -> Result<Option<i64>>,
+) -> Result<RepairRecord> {
+    let mut current = plan.consumer.clone();
+    let previous_key = old.key();
+    let key = current.key();
+    let old_backing = old
+        .backing_identity
+        .as_ref()
+        .context("no recorded backing identity")?;
+    let new_backing = current
+        .backing_identity
+        .as_ref()
+        .context("no live backing identity")?;
+    ensure!(
+        old.path == current.path
+            && old.namespace == current.namespace
+            && old.workspace_suffix == current.workspace_suffix
+            && (old.provenance == current.provenance
+                || legacy_local_provenance_matches(old, &current))
+            && old.workspace.repair_matches(&current.workspace)
+            && old.worktree.repair_matches(&current.worktree)
+            && old.common.repair_matches(&current.common)
+            && old_backing.repair_matches(new_backing),
+        "registered workspace or backing changed; leaving it untouched"
+    );
+    let new_device = new_backing.device;
+    let mut refresh = |backing: &Directory| {
+        let id = refresh_adoption(backing.path(), backing.file(), apply)?;
+        ensure!(
+            old.adoption_id.is_none() || id == old.adoption_id,
+            "registered adoption ID changed"
+        );
+        Ok(id)
+    };
+    let adoption_id = if !apply {
+        refresh(&pin_linked_backing(policy, &plan)?)?
+    } else {
+        let _lease = crate::target_use::shared(
+            &registry.lease_scope(&current.namespace),
+            "repair",
+            &mut std::io::stderr(),
+        )?;
+        let mut adoption_id = None;
+        registry.update(|inventory| {
+            let record = inventory
+                .consumers
+                .get(&previous_key)
+                .or_else(|| inventory.intents.get(&previous_key).map(|p| &p.consumer))
+                .context("registration disappeared during repair")?;
+            ensure!(
+                record.path == old.path
+                    && same_placement(record, old)
+                    && record.backing_identity == old.backing_identity
+                    && record.adoption_id == old.adoption_id,
+                "registration changed during repair"
+            );
+            ensure!(
+                key == previous_key || !inventory.consumers.contains_key(&key),
+                "repaired consumer key is already registered"
+            );
+            let backing = pin_linked_backing(policy, &plan)?;
+            adoption_id = refresh(&backing)?;
+            backing.publish_usage_projection(&key, &current.path)?;
+            current.adoption_id = adoption_id;
+            current.ephemeral = record.ephemeral;
+            current.last_seen_unix = Some(now_unix());
+            inventory.consumers.remove(&previous_key);
+            inventory.consumers.insert(key.clone(), current);
+            if inventory
+                .intents
+                .get(&previous_key)
+                .is_some_and(|p| p.consumer.namespace == plan.consumer.namespace)
+            {
+                inventory.intents.remove(&previous_key);
+            }
+            Ok(())
+        })?;
+        if key != previous_key
+            && let Ok(backing) = pin_linked_backing(policy, &plan)
+        {
+            let _ = backing.remove_usage_projection(&previous_key);
+        }
+        adoption_id
+    };
+    Ok(RepairRecord {
+        path: plan.consumer.path,
+        backing: plan.backing,
+        previous_key,
+        key,
+        previous_backing_device: old_backing.device,
+        backing_device: new_device,
+        adoption_id,
+    })
 }
 
 /// Recover any interrupted provisioning intent for `consumer_key` by inspecting state.
@@ -527,6 +721,89 @@ mod tests {
                 .adoption_id,
             Some(42)
         );
+    }
+
+    #[test]
+    fn repair_preserves_the_link_payload_and_existing_consent() {
+        let f = TxFixture::new(ManagedConsent::VerifiedIdle {
+            lifecycle: true,
+            pressure: true,
+        });
+        f.init_git("dev");
+        let reg = f.registry();
+        let cargo = Path::new(env!("CARGO"));
+        let cargo_home = f.root.path().join("cargo-home");
+        provision(
+            &f.policy,
+            &reg,
+            &f.repo(),
+            cargo,
+            &cargo_home,
+            &f.env,
+            ProvisionOptions::default(),
+            |_, _| Ok(52),
+        )
+        .unwrap();
+        reg.update(|inventory| {
+            inventory
+                .consumers
+                .values_mut()
+                .next()
+                .unwrap()
+                .orphaned_since_unix = Some(10);
+            Ok(())
+        })
+        .unwrap();
+        f.git(&["symbolic-ref", "HEAD", "refs/heads/renamed"]);
+        let old = reg.read().unwrap().consumers.into_values().next().unwrap();
+        let plan = linked_plan(&f.policy, &f.repo(), cargo, &cargo_home, &f.env).unwrap();
+        assert!(plan.backing.ends_with("dev"));
+        let payload = plan.backing.join("payload");
+        fs::write(&payload, b"keep").unwrap();
+        let preview =
+            repair_linked_consumer(&f.policy, &reg, &old, plan.clone(), false, |_, _, apply| {
+                assert!(!apply);
+                Ok(Some(52))
+            })
+            .unwrap();
+        assert_eq!(preview.adoption_id, Some(52));
+        assert_eq!(
+            reg.read().unwrap().consumers[&old.key()].orphaned_since_unix,
+            Some(10)
+        );
+
+        let result = repair_linked_consumer(
+            &f.policy,
+            &reg,
+            &old,
+            plan.clone(),
+            true,
+            |path, _, apply| {
+                assert_eq!(path, plan.backing);
+                assert!(apply);
+                Ok(Some(52))
+            },
+        )
+        .unwrap();
+        let registered = &reg.read().unwrap().consumers[&result.key];
+        assert_eq!(registered.adoption_id, Some(52));
+        assert_eq!(registered.orphaned_since_unix, None);
+        assert_eq!(fs::read(&payload).unwrap(), b"keep");
+        assert_eq!(fs::read_link(&plan.source).unwrap(), plan.backing);
+
+        fs::rename(&plan.backing, plan.backing.with_extension("old")).unwrap();
+        fs::create_dir(&plan.backing).unwrap();
+        let replacement = linked_plan(&f.policy, &f.repo(), cargo, &cargo_home, &f.env).unwrap();
+        let error = repair_linked_consumer(
+            &f.policy,
+            &reg,
+            registered,
+            replacement,
+            false,
+            |_, _, _| panic!("replacement must not receive consent"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("workspace or backing changed"));
     }
 
     #[test]

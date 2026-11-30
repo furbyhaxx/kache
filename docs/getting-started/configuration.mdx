@@ -12,11 +12,11 @@ Kache resolves settings in this order:
 
 Some settings exist only as environment variables, among them `KACHE_DISABLED`, `KACHE_CONFIG`, `KACHE_HOST_CONFIG`, `KACHE_SOCKET_PATH`, `KACHE_TRUST_DOMAIN`, the logging and progress controls, and the S3 and OCI credentials. Where the tables below list one, its TOML key is `none`.
 
-### Managed storage policy schema
+### Managed build storage
 
-The typed `[managed_storage]` schema is available for the managed-target integration.
-It does **not** yet provision targets, migrate payloads, or enable cleanup. Existing
-`targets adopt` consent and external-target settings remain unchanged.
+`[managed_storage]` configures backing directories for `kache targets provision`,
+`absorb`, `lease`, and [repair](/docs/commands/reference#managed-target-recovery).
+Existing `targets adopt` consent and external-target settings remain separate.
 
 Managed-storage authority is loaded from the host file and the user file
 (`KACHE_CONFIG`, otherwise the XDG user config), never an automatically discovered

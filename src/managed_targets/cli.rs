@@ -9,8 +9,13 @@ mod unix_cli {
     use super::*;
     use crate::compiler_store::Store;
     use crate::managed_targets::{
+        directory::Directory,
         registry::Registry,
-        transaction::{ProvisionOptions, ProvisionReport, provision as run_provision},
+        transaction::{
+            ProvisionOptions, ProvisionReport, RepairRecord, linked_plan, pin_linked_backing,
+            provision as run_provision, repair_linked_consumer, same_placement,
+        },
+        unix::verify_mount,
     };
     use anyhow::{Context, ensure};
     use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
@@ -323,6 +328,165 @@ mod unix_cli {
         Ok(())
     }
 
+    pub(super) fn repair(
+        config: &Config,
+        path: Option<&Path>,
+        apply: bool,
+        json: bool,
+    ) -> Result<()> {
+        #[derive(Default, serde::Serialize)]
+        struct Report {
+            applied: bool,
+            repairs: Vec<RepairRecord>,
+            other_adoptions: Vec<i64>,
+            missing: usize,
+            unchanged: usize,
+            skipped: Vec<(PathBuf, String)>,
+        }
+
+        let policy = Config::managed_storage()?
+            .context("managed-storage is not configured in host or user config")?;
+        let env = captured_env();
+        let cargo = resolve_cargo(&env);
+        let cargo_home = resolve_cargo_home(&env)?;
+        let registry = Registry::open_xdg(&env, &policy)?;
+        let workspace = path.map(|p| resolve_cwd(Some(p))).transpose()?;
+        let inventory = registry.read()?;
+        let mut consumers = inventory.consumers;
+        for (key, intent) in inventory.intents {
+            consumers.entry(key).or_insert(intent.consumer);
+        }
+        if let Some(workspace) = &workspace {
+            ensure!(
+                consumers.values().any(|c| &c.path == workspace),
+                "no managed target registered for {}",
+                workspace.display()
+            );
+        }
+        let mut report = Report {
+            applied: apply,
+            ..Report::default()
+        };
+        let store = if matches!(
+            policy.consent,
+            crate::config::managed_storage::ManagedConsent::VerifiedIdle { .. }
+        ) {
+            Some(if apply {
+                Store::open(config)?
+            } else {
+                Store::open_read_only(config)?
+            })
+        } else {
+            None
+        };
+        for old in consumers.values() {
+            if workspace.as_ref().is_some_and(|path| path != &old.path) {
+                continue;
+            }
+            if matches!(std::fs::symlink_metadata(&old.path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+            {
+                report.missing += 1;
+                continue;
+            }
+            let result = (|| {
+                let plan = linked_plan(&policy, &old.path, &cargo, &cargo_home, &env)?;
+                let current = &plan.consumer;
+                if old.key() == current.key()
+                    && old.backing_identity == current.backing_identity
+                    && same_placement(old, current)
+                    && old.orphaned_since_unix.is_none()
+                {
+                    return Ok(None);
+                }
+                repair_linked_consumer(&policy, &registry, old, plan, apply, |path, file, apply| {
+                    let Some(store) = &store else {
+                        return Ok(None);
+                    };
+                    Ok(store
+                        .refresh_external_target_adoption_pinned(path, file, apply)?
+                        .map(|adoption| adoption.id))
+                })
+                .map(Some)
+            })();
+            match result {
+                Ok(Some(repair)) => report.repairs.push(repair),
+                Ok(None) => report.unchanged += 1,
+                Err(err) => report.skipped.push((old.path.clone(), format!("{err:#}"))),
+            }
+        }
+        if workspace.is_none()
+            && let Some(store) = &store
+        {
+            let mount = verify_mount(&policy)?;
+            let target_root = policy.target_root();
+            for adoption in store.list_adoptions()? {
+                let path = &adoption.backing_path;
+                if path == &target_root
+                    || !path.starts_with(&target_root)
+                    || report
+                        .repairs
+                        .iter()
+                        .any(|item| item.adoption_id == Some(adoption.id))
+                    || (adoption.btrfs_fsid.is_some() && adoption.identity.device == mount.device)
+                    || matches!(std::fs::symlink_metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+                {
+                    continue;
+                }
+                let result = (|| {
+                    let backing = Directory::open(path)?;
+                    backing.check(true, Some(mount.device))?;
+                    let refreshed = store.refresh_external_target_adoption_pinned(
+                        path,
+                        backing.file(),
+                        apply,
+                    )?;
+                    Ok::<_, anyhow::Error>(refreshed.is_some_and(|fresh| fresh != adoption))
+                })();
+                match result {
+                    Ok(true) => report.other_adoptions.push(adoption.id),
+                    Ok(false) => {}
+                    Err(err) => report.skipped.push((path.clone(), format!("{err:#}"))),
+                }
+            }
+        }
+        if json {
+            crate::machine::emit("targets-repair", &report, Vec::new())?;
+        } else {
+            let verb = if apply { "Repaired" } else { "Would repair" };
+            for item in &report.repairs {
+                let consent = item
+                    .adoption_id
+                    .map_or_else(|| "no adoption".to_string(), |id| format!("adoption #{id}"));
+                println!(
+                    "{verb} {} -> {} ({consent})",
+                    item.path.display(),
+                    item.backing.display()
+                );
+            }
+            for (path, reason) in &report.skipped {
+                eprintln!("Skipped {}: {reason}", path.display());
+            }
+            println!(
+                "{verb} {} managed target(s); {} unchanged, {} missing, {} skipped.",
+                report.repairs.len(),
+                report.unchanged,
+                report.missing,
+                report.skipped.len()
+            );
+            if !report.other_adoptions.is_empty() {
+                println!(
+                    "{verb} {} other backing adoption(s).",
+                    report.other_adoptions.len()
+                );
+            }
+        }
+        ensure!(
+            report.skipped.is_empty(),
+            "some managed targets could not be repaired"
+        );
+        Ok(())
+    }
+
     pub(super) fn reap_preview(config: &Config, dry_run: bool, json: bool) -> Result<()> {
         use crate::managed_targets::reconcile::{LifecyclePolicy, reconcile as run_reconcile};
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -394,12 +558,11 @@ mod unix_cli {
     }
 
     pub(super) fn lease(
+        config: &Config,
         path: Option<&Path>,
         label: Option<&str>,
         command: &[OsString],
     ) -> Result<()> {
-        use crate::managed_targets::unix::{Decision, Operation, plan_with_intents};
-
         ensure!(!command.is_empty(), "lease requires a command after --");
         let policy = Config::managed_storage()?
             .context("managed-storage is not configured in host or user config")?;
@@ -408,35 +571,38 @@ mod unix_cli {
         let cargo = resolve_cargo(&env);
         let cargo_home = resolve_cargo_home(&env)?;
         let registry = Registry::open_xdg(&env, &policy)?;
-        let inventory = registry.read()?;
-        let consumers: Vec<_> = inventory.consumers.values().cloned().collect();
-        let intents: Vec<_> = inventory.intents.values().cloned().collect();
-
-        let namespace = match plan_with_intents(
-            &policy,
-            &cwd,
-            &cargo,
-            &cargo_home,
-            &env,
-            Operation::Provision,
-            &consumers,
-            &intents,
-        )? {
-            Decision::Ready(plan) => plan.consumer.namespace,
-            Decision::OptOut(reason) => anyhow::bail!("cannot lease opted-out workspace: {reason}"),
-        };
+        let plan = linked_plan(&policy, &cwd, &cargo, &cargo_home, &env)?;
+        let current = &plan.consumer;
+        ensure!(
+            registry.read()?.consumers.values().any(|registered| {
+                same_placement(registered, current)
+                    && registered.workspace.same_object(&current.workspace)
+                    && registered.worktree.same_object(&current.worktree)
+                    && registered.common.same_object(&current.common)
+                    && registered
+                        .backing_identity
+                        .as_ref()
+                        .zip(current.backing_identity.as_ref())
+                        .is_some_and(|(old, new)| old.same_object(new))
+            }),
+            "target registration is missing or changed; run kache targets repair --apply or kache targets provision"
+        );
 
         let what = label
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| command[0].to_string_lossy().into_owned());
         let _lease = crate::target_use::shared(
-            &registry.lease_scope(&namespace),
+            &registry.lease_scope(&current.namespace),
             &what,
             &mut std::io::stderr(),
         )?;
+        let _cleanup_lease =
+            crate::target_use::shared(&config.cache_dir, &what, &mut std::io::stderr())?;
+        let _backing = pin_linked_backing(&policy, &plan)?;
 
         let status = std::process::Command::new(&command[0])
             .args(&command[1..])
+            .current_dir(&cwd)
             .status()
             .with_context(|| format!("spawning leased command {}", command[0].to_string_lossy()))?;
         if !status.success() {
@@ -628,18 +794,31 @@ pub(crate) fn reap_preview(config: &Config, dry_run: bool, json: bool) -> Result
     }
 }
 
+pub(crate) fn repair(config: &Config, path: Option<&Path>, apply: bool, json: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        unix_cli::repair(config, path, apply, json)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (config, path, apply, json);
+        anyhow::bail!("managed target repair is only supported on Unix");
+    }
+}
+
 pub(crate) fn lease(
+    config: &Config,
     path: Option<&Path>,
     label: Option<&str>,
     command: &[std::ffi::OsString],
 ) -> Result<()> {
     #[cfg(unix)]
     {
-        unix_cli::lease(path, label, command)
+        unix_cli::lease(config, path, label, command)
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, label, command);
+        let _ = (config, path, label, command);
         anyhow::bail!("managed target leases are only supported on Unix");
     }
 }

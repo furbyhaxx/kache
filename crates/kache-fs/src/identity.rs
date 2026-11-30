@@ -1,6 +1,47 @@
 use crate::InodeId;
 use std::{fs, io, path::Path};
 
+/// Read the Btrfs filesystem UUID from a pinned file on Linux.
+///
+/// Returns `None` on other filesystems. The UUID distinguishes filesystems;
+/// use an object handle as well to distinguish subvolumes and their contents.
+///
+/// # Errors
+///
+/// Returns an I/O error if the filesystem information cannot be read.
+#[cfg(target_os = "linux")]
+pub fn btrfs_fsid(file: &fs::File) -> io::Result<Option<[u8; 16]>> {
+    use std::os::fd::AsRawFd;
+
+    // linux/btrfs.h: FS_INFO is a 1 KiB aligned structure with fsid at byte 16.
+    let mut info = [0u64; 128];
+    let result = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            libc::_IOR::<[u64; 128]>(0x94, 31),
+            info.as_mut_ptr(),
+        )
+    };
+    if result < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EBADF)
+            && unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) } & libc::O_PATH != 0
+        {
+            let readable = fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            return btrfs_fsid(&readable);
+        }
+        return if err.raw_os_error() == Some(libc::ENOTTY) {
+            Ok(None)
+        } else {
+            Err(err)
+        };
+    }
+    let mut fsid = [0; 16];
+    fsid[..8].copy_from_slice(&info[2].to_ne_bytes());
+    fsid[8..].copy_from_slice(&info[3].to_ne_bytes());
+    Ok(Some(fsid))
+}
+
 // Linux UAPI value absent from the locked libc 0.2.189.
 #[cfg(target_os = "linux")]
 const STATX_MNT_ID_UNIQUE: libc::c_uint = 0x0000_4000;

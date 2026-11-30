@@ -5668,8 +5668,9 @@ mod external_target_inventory {
         assert_eq!(dry_run.consent_revision, adoption.consent_revision);
         assert_eq!(dry_run.btrfs_fsid, adoption.btrfs_fsid);
         assert_eq!(ro_tree_snapshot(&f.store.config.cache_dir), before);
-        let version: i64 = f
-            .inventory_db()
+        let version: i64 = open_external_target_inventory(&f.store.config.cache_dir, false)
+            .unwrap()
+            .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, 3);

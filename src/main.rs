@@ -57,6 +57,10 @@ mod prediction_share;
 mod prestage;
 mod probe;
 mod probe_memo;
+#[cfg(target_os = "linux")]
+mod reclaim;
+#[cfg(target_os = "linux")]
+mod reclaim_cache;
 mod remote;
 mod remote_backend;
 mod remote_layout;
@@ -523,6 +527,33 @@ enum Commands {
         command: Option<PressureCommands>,
     },
 
+    /// Recover space on the managed build volume
+    Reclaim {
+        /// Show candidates without changing state
+        #[arg(long, conflicts_with = "yes")]
+        dry_run: bool,
+        /// Apply without asking for confirmation
+        #[arg(long)]
+        yes: bool,
+        /// Ensure this much total free space instead of using automatic watermarks
+        #[arg(long)]
+        min_free: Option<String>,
+    },
+
+    #[command(hide = true)]
+    ReclaimSession {
+        #[arg(long, required_unless_present = "list", conflicts_with = "list")]
+        session: Option<String>,
+        #[arg(long)]
+        parent: Option<String>,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        end: bool,
+        #[arg(long)]
+        list: bool,
+    },
+
     /// Log in to the planner with your Kunobi account
     #[command(display_order = 31)]
     Login {
@@ -776,12 +807,14 @@ fn command_supports_json(command: &Option<Commands>) -> bool {
         | Commands::Clean { .. }
         | Commands::Targets { .. }
         | Commands::Pressure { .. }
+        | Commands::Reclaim { .. }
         | Commands::Doctor { .. }
         | Commands::Stats { .. }
         | Commands::Explain { .. }
         | Commands::Diff { .. }
         | Commands::Report { .. } => true,
         Commands::Init { shims, .. } => shims.is_none(),
+        Commands::ReclaimSession { .. } => false,
         Commands::Daemon { command } => match command {
             None | Some(DaemonCommands::Status) => true,
             Some(
@@ -1392,6 +1425,24 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
         Some(Commands::Pressure {
             command: None | Some(PressureCommands::Status),
         }) => managed_targets::cli::pressure_status(&config, json),
+        #[cfg(target_os = "linux")]
+        Some(Commands::Reclaim {
+            dry_run,
+            yes,
+            min_free,
+        }) => reclaim::command(&config, dry_run, yes, min_free.as_deref(), json),
+        #[cfg(target_os = "linux")]
+        Some(Commands::ReclaimSession {
+            session,
+            parent,
+            pid,
+            end,
+            list,
+        }) => reclaim::session_command(session, parent, pid, end, list),
+        #[cfg(not(target_os = "linux"))]
+        Some(Commands::Reclaim { .. } | Commands::ReclaimSession { .. }) => {
+            Err(anyhow::anyhow!("managed volume reclaim requires Linux"))
+        }
         #[cfg(unix)]
         Some(Commands::Init {
             shims: Some(dir),
@@ -2833,13 +2884,19 @@ mod tests {
         for hidden in [
             "install-shims",
             "save-manifest",
+            "reclaim-session",
             "--tracked",
-            "--stale-schema",
         ] {
             assert!(!script.contains(hidden), "{hidden}");
         }
         assert!(command.find_subcommand("stats").is_some());
         assert!(command.find_subcommand("diff").is_none());
+        let clean = command.find_subcommand("clean").unwrap();
+        assert!(
+            clean
+                .get_arguments()
+                .all(|arg| arg.get_long() != Some("stale-schema"))
+        );
     }
 
     #[test]
@@ -2894,6 +2951,8 @@ mod tests {
                 "targets",
                 "pressure",
                 "explain",
+                #[cfg(target_os = "linux")]
+                "reclaim",
                 "list",
                 "sync",
                 "login",

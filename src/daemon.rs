@@ -6735,6 +6735,8 @@ impl Daemon {
     }
 
     fn run_hinted_sweep(&self) {
+        #[cfg(target_os = "linux")]
+        crate::reclaim::hint(&self.config);
         // Released on unwind too, or one panic would swallow every later hint.
         struct Release<'a>(&'a AtomicBool);
         impl Drop for Release<'_> {
@@ -6803,6 +6805,15 @@ impl Daemon {
         if !crate::wrapper::auto_gc_sweep_due(config, size) {
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        let _reclaim = if crate::reclaim::replaces_legacy() {
+            let Some(guard) = crate::reclaim::capacity_guard(&self.config)? else {
+                return Ok(());
+            };
+            Some(guard)
+        } else {
+            None
+        };
         // Under gc.lock like every driver, so the totals cannot race.
         let store = Store::open(config)?;
         let stats = self.automatic_size_pass(config, &store, size)?;
@@ -7214,6 +7225,10 @@ fn spawn_periodic_gc_with_pressure_interval(
     }
     let gc_daemon = daemon.clone();
     let shared_owner = daemon.config.maintenance_owner.is_some() && daemon.config.auto_gc;
+    #[cfg(target_os = "linux")]
+    let managed_reclaim = crate::reclaim::replaces_legacy();
+    #[cfg(not(target_os = "linux"))]
+    let managed_reclaim = false;
     Some(tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -7224,7 +7239,7 @@ fn spawn_periodic_gc_with_pressure_interval(
         pressure.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = interval.tick() => {
+                _ = interval.tick(), if !managed_reclaim => {
                     tracing::info!("periodic GC sweep starting");
                     let gc = gc_daemon.clone();
                     match tokio::task::spawn_blocking(move || {
@@ -7565,6 +7580,14 @@ async fn server_main(
     let gc_handle = spawn_periodic_gc(&daemon);
 
     let maintenance_handle = spawn_periodic_maintenance(config, &daemon);
+    #[cfg(target_os = "linux")]
+    let reclaim_handle = match crate::reclaim::spawn(config) {
+        Ok(handle) => handle,
+        Err(error) => {
+            tracing::error!("cannot start reclaim: {error:#}");
+            None
+        }
+    };
 
     // The remote key cache only serves speculative planning. Exact-key remote
     // checks and uploads do not depend on it, so the whole-remote LIST runs
@@ -7692,6 +7715,11 @@ async fn server_main(
     }
     if let Some(h) = maintenance_handle {
         h.abort();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(handle) = reclaim_handle {
+        handle.abort();
+        let _ = handle.await;
     }
     // Stop producers before draining the tasks and taking the final counters.
     let producers = [Some(sweep_handle), cache_handle, manifest_handle];

@@ -316,6 +316,20 @@ pub(crate) fn try_exclusive(cache_dir: &Path) -> io::Result<Option<Reservation>>
     Ok(Some(reservation))
 }
 
+/// Exclude global cleanup while allowing users of unrelated managed targets.
+#[cfg(target_os = "linux")]
+pub(crate) fn try_shared_reservation(cache_dir: &Path) -> io::Result<Option<Reservation>> {
+    let file = open(cache_dir)?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(Reservation {
+            holder: None,
+            _lease: Lease::new(file),
+        })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
 /// Reserve without creating or removing a holder diagnostic; an old one may remain.
 pub(crate) fn try_exclusive_unrecorded(cache_dir: &Path) -> io::Result<Option<Reservation>> {
     let file = open(cache_dir)?;

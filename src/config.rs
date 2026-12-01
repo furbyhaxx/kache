@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-fn maintenance_owner_uid(owner: &str) -> Option<libc::uid_t> {
+pub(crate) fn maintenance_owner_uid(owner: &str) -> Option<libc::uid_t> {
     let owner = owner.trim();
     if let Ok(uid) = owner.parse() {
         return Some(uid);
@@ -1745,6 +1745,20 @@ impl Config {
     /// Load managed storage authority from host/user files, excluding repository settings.
     pub fn managed_storage() -> Result<Option<ManagedStorage>> {
         managed_storage::load()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reclaim_policy() -> Result<Option<crate::reclaim::Policy>> {
+        let Some(host) = read_host_config_snapshot() else {
+            return Ok(None);
+        };
+        let mut table = parse_host_config(&host)?;
+        let Some(settings) = table.remove("reclaim") else {
+            return Ok(None);
+        };
+        let settings: crate::reclaim::Policy = settings.try_into()?;
+        settings.validate()?;
+        Ok(settings.enabled.then_some(settings))
     }
 
     pub fn load() -> Result<Self> {

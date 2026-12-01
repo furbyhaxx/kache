@@ -103,16 +103,20 @@ pub(crate) fn unix_now_secs() -> u64 {
 /// their own failures; one failing does not stop the other. The dedup slice
 /// runs only when the earlier steps left the gap free.
 pub(crate) fn run(config: &Config, trigger: Trigger<'_>) {
+    #[cfg(target_os = "linux")]
+    let managed_reclaim = crate::reclaim::replaces_legacy();
+    #[cfg(not(target_os = "linux"))]
+    let managed_reclaim = false;
     let shared = config.automatic_maintenance_allowed().then(|| {
         let heal = crate::blob_heal::run(config, trigger);
         let compact = crate::index_compact::run(config, trigger);
         let discovered = crate::worktree_discovery::run(config, trigger);
-        let cleaned = crate::target_cleanup::run(config, trigger);
+        let cleaned = !managed_reclaim && crate::target_cleanup::run(config, trigger);
         (heal, compact, discovered, cleaned)
     });
     #[cfg(unix)]
     crate::managed_targets::reconcile::periodic_tick();
-    let reaped = crate::external_reaper::run(config, trigger);
+    let reaped = !managed_reclaim && crate::external_reaper::run(config, trigger);
     if let Some((heal, compact, discovered, cleaned)) = shared
         && gap_still_free(
             heal.as_ref(),

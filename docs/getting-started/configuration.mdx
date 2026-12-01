@@ -338,9 +338,46 @@ Compaction needs free disk of about twice the live index size, not the file size
 
 A live index above 8 GiB is never compacted automatically, because the rewrite would hold the index for too long. The daemon logs that it skipped it; run `kache doctor --repair` when no build is running.
 
+### Managed volume reclaim
+
+On Linux, add `[reclaim]` to the host config to let the maintenance-owner
+daemon recover space on the volume in `[managed_storage]`.
+
+```toml
+[reclaim]
+enabled = true
+start_used_percent = 70
+stop_used_percent = 50
+target_min_age_hours = 6
+other_idle_hours = 12
+check_interval_seconds = 300
+participating_users = ["furbyhaxx"]
+```
+
+List the users whose target inventories share the volume. Each user's Kache
+daemon rechecks and clears its own targets. The maintenance owner needs
+permission to read the volume's quota. An unreadable quota blocks reclaim.
+
+The daemon also protects a physical free-space reserve of 64 GiB or 20% of
+the volume limit, whichever is smaller. Pressure from a neighboring subvolume
+only triggers recovery of that reserve. The compiler cache size budget
+remains a separate limit.
+
+Reclaim replaces the old automatic target and free-space sweeps on this host.
+Before switching, remove `cache.auto_recover_min_free_bytes`,
+`cache.auto_recover_targets`, and old automatic target cleanup settings.
+Keep explicit managed-storage and external adoption permissions. Only register
+disposable scratch or secondary Kache stores: use `[[reclaim.scratch]]` or
+`[[reclaim.secondary_caches]]` with an absolute `path` and the account name in
+`owner`. These directories must be owned by that account and lie on the
+managed volume outside its target namespace.
+
+Use [`kache reclaim --dry-run`](/docs/commands/reference#kache-reclaim)
+to see the goal, candidate targets and why a target would be kept.
+
 ### Target directory cleanup
 
-Builds through Kache record the target directories they use; `kache clean --dry-run` lists them. The daemon checks that list at most once an hour, when the machine is quiet, and removes:
+On hosts with managed volume reclaim disabled, builds through Kache record the target directories they use; `kache clean --dry-run` lists them. The daemon checks that list at most once an hour, when the machine is quiet, and removes:
 
 - target directories whose workspace was deleted and whose last recorded activity is at least a day old, such as the target of a removed worktree built with its own `CARGO_TARGET_DIR`. Set `cache.auto_clean_orphaned_targets = false` or `KACHE_AUTO_CLEAN_ORPHANED_TARGETS=0` to keep them.
 - with `cache.auto_clean_idle_targets_days` or `cache.auto_clean_idle_targets_hours` set, target directories whose recorded activity is older than that window, whether or not their workspace still exists.

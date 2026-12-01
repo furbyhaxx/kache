@@ -166,7 +166,7 @@ impl ProfileLocks {
     }
 
     fn matches(&self, root: &Path) -> bool {
-        if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+        if !fs::metadata(root).is_ok_and(|m| m.is_dir()) {
             return false;
         }
         self.0.iter().all(|held| {
@@ -307,7 +307,7 @@ fn verify_adoption_from_config(
     config: &Config,
     file: &File,
 ) -> anyhow::Result<Option<ExternalTargetAdoption>> {
-    let store_config: crate::store::Config = config.into();
+    let store_config: kache_store::config::Config = config.into();
     let adoptions = Store::read_adoptions(&store_config)?;
     let mut found = None;
     for adoption in adoptions {
@@ -834,16 +834,27 @@ fn recover_quarantine(
     adoption_id: i64,
     lease_scope: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let _global = crate::target_use::try_exclusive(&config.cache_dir)?
-        .context("target-use reservation busy")?;
-    let _scoped = match lease_scope {
-        Some(scope) => {
-            Some(crate::target_use::try_exclusive(scope)?.context("managed target lease busy")?)
-        }
-        None => None,
-    };
+    let (_global, _scoped) =
+        pressure_target_reservation(config, lease_scope)?.context("target-use reservation busy")?;
     let _backing_lock = BackingLock::try_lock(&backing.file)?.context("backing lock busy")?;
     recover_quarantine_locked(config, backing, adoption_id)
+}
+
+type TargetReservation = crate::target_use::Reservation;
+
+fn pressure_target_reservation(
+    config: &Config,
+    lease_scope: Option<&Path>,
+) -> anyhow::Result<Option<(TargetReservation, Option<TargetReservation>)>> {
+    let Some(scope) = lease_scope else {
+        return Ok(
+            crate::target_use::try_exclusive(&config.cache_dir)?.map(|global| (global, None))
+        );
+    };
+    let Some(global) = crate::target_use::try_shared_reservation(&config.cache_dir)? else {
+        return Ok(None);
+    };
+    Ok(crate::target_use::try_exclusive(scope)?.map(|scoped| (global, Some(scoped))))
 }
 
 pub(super) fn pressure_observe(config: &Config, mount: &Path) -> anyhow::Result<usize> {
@@ -867,7 +878,7 @@ pub(super) fn pressure_observe_at(
     let mount_dev = mount_meta.dev();
     let now_secs = system_time_secs(now).unwrap_or(0);
 
-    let store_config: crate::store::Config = config.into();
+    let store_config: kache_store::config::Config = config.into();
     let adoptions = Store::read_adoptions(&store_config)?;
     if adoptions.is_empty() {
         return Ok(0);
@@ -952,7 +963,7 @@ pub(super) fn pressure_candidates_at(
     let mount_dev = mount_meta.dev();
     let now_secs = system_time_secs(now).unwrap_or(0);
 
-    let store_config: crate::store::Config = config.into();
+    let store_config: kache_store::config::Config = config.into();
     let adoptions = Store::read_adoptions(&store_config)?;
     if adoptions.is_empty() {
         return Ok(Vec::new());
@@ -1150,7 +1161,7 @@ pub(super) fn pressure_candidates_at(
                     Some("interrupted quarantine pending recovery".to_owned()),
                     true,
                 )
-            } else if let Some(holders) = &global_lease {
+            } else if let Some(holders) = global_lease.as_ref().filter(|_| managed_meta.is_none()) {
                 (Some(format_lease_blockers(holders)), false)
             } else if let Some(holders) =
                 managed_meta.and_then(|m| crate::target_use::blockers_readonly(&m.lease_scope))
@@ -1252,7 +1263,7 @@ pub(super) fn pressure_apply_at(
     let mount_dev = mount_meta.dev();
     let now_secs = system_time_secs(now).unwrap_or(0);
 
-    let store_config: crate::store::Config = config.into();
+    let store_config: kache_store::config::Config = config.into();
     let adoptions = Store::read_adoptions(&store_config)?;
     if adoptions.is_empty() {
         return Ok(false);
@@ -1334,17 +1345,8 @@ fn apply_to_verified_backing(
     lease_scope: Option<&Path>,
     now_secs: u64,
 ) -> anyhow::Result<bool> {
-    let Some(_global) = crate::target_use::try_exclusive(&config.cache_dir)? else {
+    let Some((_global, _scoped)) = pressure_target_reservation(config, lease_scope)? else {
         return Ok(false);
-    };
-    let _scoped = match lease_scope {
-        Some(scope) => {
-            let Some(res) = crate::target_use::try_exclusive(scope)? else {
-                return Ok(false);
-            };
-            Some(res)
-        }
-        None => None,
     };
     let Some(_backing_lock) = BackingLock::try_lock(&backing.file)? else {
         return Ok(false);
@@ -1471,4 +1473,41 @@ fn apply_to_verified_backing(
         "pressure target reclaimed"
     );
     Ok(true)
+}
+
+#[cfg(test)]
+#[test]
+fn managed_pressure_reservations_exclude_only_the_target_and_global_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = crate::test_support::test_config(temp.path().join("cache"));
+    let active = temp.path().join("active");
+    let idle = temp.path().join("idle");
+    let _active = crate::target_use::shared(&active, "cargo test", &mut std::io::sink()).unwrap();
+    let global =
+        crate::target_use::shared(&config.cache_dir, "cargo test", &mut std::io::sink()).unwrap();
+    assert!(
+        pressure_target_reservation(&config, Some(&active))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        pressure_target_reservation(&config, None)
+            .unwrap()
+            .is_none()
+    );
+    let idle = pressure_target_reservation(&config, Some(&idle))
+        .unwrap()
+        .unwrap();
+    drop(global);
+    assert!(
+        crate::target_use::try_exclusive(&config.cache_dir)
+            .unwrap()
+            .is_none()
+    );
+    drop(idle);
+    assert!(
+        crate::target_use::try_exclusive(&config.cache_dir)
+            .unwrap()
+            .is_some()
+    );
 }

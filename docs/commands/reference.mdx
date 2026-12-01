@@ -142,7 +142,7 @@ whose identity or link changed. `status` reports managed consumers;
 
 Removal rechecks each directory's identity and skips one that changed since the scan. For tracked targets it also skips paths that are missing, moved or no longer a derived target directory, and targets of the current workspace. A directory you name gets no such filter, so `kache clean . --yes` at a workspace root removes that workspace's `target/`. A target is skipped in every mode while a running build holds its `.cargo-lock`. While any Cargo command started through Kache (`kache cargo` or the `cargo` shim) or any `kache test-runner` test is running, the clean skips every target. A target that cannot be removed is reported and makes the command exit 1.
 
-The daemon removes tracked targets on its own, on a quiet machine at most once an hour: a target whose workspace was deleted, once no build has used it for a day (`auto_clean_orphaned_targets`, on by default); idle ones when `auto_clean_idle_targets_days` is set; and, when `auto_recover_targets` is on, idle ones while free disk space is below the `auto_recover_min_free_bytes` floor. See [Target directory cleanup](/docs/getting-started/configuration#target-directory-cleanup).
+On hosts without [managed volume reclaim](/docs/getting-started/configuration#managed-volume-reclaim), the daemon can remove idle tracked targets during quiet hourly maintenance. See [Target directory cleanup](/docs/getting-started/configuration#target-directory-cleanup) for the legacy rules.
 
 ### Obsolete units in live targets
 
@@ -192,6 +192,34 @@ kache targets share --apply target/
 `--apply` replaces a proven match with a clone of the stored blob. Cloning needs a filesystem that supports file clones (reflinks). On other filesystems every match stays in place and is counted as failed. The replacement keeps the file's mode and modification time. The pass takes the profile's `.cargo-lock` and skips a target a running build holds. It does not hardlink, it does not copy a file onto another volume, and it does not enter `incremental/` or `.fingerprint/`. Without `--apply` it only reports.
 
 With `cache.auto_share_target_files` on (the default), the daemon runs one short slice of the same pass, with `--apply`, while the machine is idle. The slice stops when a compile starts. A check that already repaired the index or swept targets does not also run the slice.
+
+## `kache reclaim`
+
+```bash
+kache reclaim --dry-run --json
+sudo kache reclaim --yes
+sudo kache reclaim --min-free 64GiB --yes
+```
+
+Recover space on the configured build volume. The daemon starts at 70% used
+and stops at 50% by default. `--min-free` instead asks for that much **total**
+free space on this run. An interactive apply asks first unless you pass `--yes`.
+Only the maintenance owner can apply a host-wide run.
+
+The daemon clears abandoned staging and registered scratch, then inactive
+target outputs at least six hours old. It keeps live worktrees, their `target`
+links and their backing directories. It evicts cold compiler cache entries
+only if those earlier steps leave a shortfall.
+
+Use `kache targets lease -- <command>` for builds and binaries that need
+protection until they exit. An agent session itself does not hold a lease.
+Direct Cargo locks and process scans cover observable users, but cannot see
+every unleased process.
+
+Dry-run is read-only. A participating user sees their own inventory; the
+maintenance owner sees all available inventories. An apply exits nonzero
+if it cannot confirm the goal. Read the status and remaining deficit before
+retrying.
 
 ## `kache init`
 

@@ -7789,7 +7789,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 continue;
             }
             let write_started = std::time::Instant::now();
-            let removal = self.remove_entry_guarded(key, Some(grace));
+            let removal = self.remove_entry_guarded_impl(
+                key,
+                Some(grace),
+                #[cfg(unix)]
+                pinned_store.as_ref(),
+                || {},
+                || {},
+            );
             let took = write_started.elapsed();
             if removal.is_ok()
                 && let Some(pause) = pacer.after_write(took)
@@ -8525,6 +8532,24 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         after_meta_read: impl FnOnce(),
         before_dir_cleanup: impl FnOnce(),
     ) -> Result<GuardedRemoval> {
+        self.remove_entry_guarded_impl(
+            cache_key,
+            skip_if_idle_lt,
+            #[cfg(unix)]
+            None,
+            after_meta_read,
+            before_dir_cleanup,
+        )
+    }
+
+    fn remove_entry_guarded_impl(
+        &self,
+        cache_key: &str,
+        skip_if_idle_lt: Option<Duration>,
+        #[cfg(unix)] pinned_store: Option<&crate::safe_dir::PinnedDir>,
+        after_meta_read: impl FnOnce(),
+        before_dir_cleanup: impl FnOnce(),
+    ) -> Result<GuardedRemoval> {
         self.refuse_write("remove an entry")?;
         // Boxed so the republication-retry loop below stays non-generic; the
         // production closures are zero-sized, so no allocation happens.
@@ -8535,6 +8560,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             match self.remove_entry_attempt(
                 cache_key,
                 skip_if_idle_lt,
+                #[cfg(unix)]
+                pinned_store,
                 after_meta_read.take(),
                 before_dir_cleanup.take(),
             )? {
@@ -8558,11 +8585,37 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         &self,
         cache_key: &str,
         skip_if_idle_lt: Option<Duration>,
+        #[cfg(unix)] pinned_store: Option<&crate::safe_dir::PinnedDir>,
         after_meta_read: Option<Box<dyn FnOnce() + '_>>,
         before_dir_cleanup: Option<Box<dyn FnOnce() + '_>>,
     ) -> Result<RemovalAttempt> {
         let entry_dir = self.entry_dir(cache_key);
         let meta_path = entry_dir.join("meta.json");
+        #[cfg(unix)]
+        let pinned_entry = pinned_store
+            .map(|store| {
+                anyhow::ensure!(
+                    kache_format::is_valid_cache_key(cache_key),
+                    "invalid cache key"
+                );
+                let key = std::ffi::CString::new(cache_key)?;
+                let entry = store
+                    .open_child_dir(&key)?
+                    .context("cache entry disappeared")?;
+                Ok::<_, anyhow::Error>((store, key, entry))
+            })
+            .transpose()?;
+        let read_meta = || {
+            #[cfg(unix)]
+            if let Some((store, key, entry)) = &pinned_entry {
+                let current = store.fstatat_nofollow(key)?;
+                if current.identity != entry.identity() {
+                    return Err(std::io::Error::other("cache entry moved"));
+                }
+                return std::io::read_to_string(entry.open_child_file_nofollow(c"meta.json")?);
+            }
+            fs::read_to_string(&meta_path)
+        };
 
         // Load the blob hashes this entry references. If `meta.json` exists but
         // can't be read or parsed, we CANNOT know which blobs to decrement —
@@ -8572,7 +8625,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // (GC / purge / `doctor --repair`) log and move on, and the entry stays
         // accounted-for until a fresh `put` (INSERT OR REPLACE) overwrites it.
         let meta_content: String;
-        let hashes: Vec<String> = match fs::read_to_string(&meta_path) {
+        let hashes: Vec<String> = match read_meta() {
             Ok(content) => {
                 let meta: EntryMeta = serde_json::from_str(&content).with_context(|| {
                     format!(
@@ -8581,7 +8634,15 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                     )
                 })?;
                 meta_content = content;
-                meta.files.iter().map(|f| f.hash.clone()).collect()
+                let hashes: Vec<_> = meta.files.iter().map(|f| f.hash.clone()).collect();
+                #[cfg(unix)]
+                if pinned_store.is_some() {
+                    anyhow::ensure!(
+                        hashes.iter().all(|hash| is_blob_hash_name(hash)),
+                        "invalid blob hash in {cache_key}"
+                    );
+                }
+                hashes
             }
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
@@ -8625,7 +8686,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 // fs::metadata, not Path::exists: exists() swallows every
                 // error as false, and a permission failure must refuse like
                 // the unreadable-meta arm below, not report already-absent.
-                let meta_is_back = match fs::metadata(&meta_path) {
+                let meta_is_back = match read_meta() {
                     Ok(_) => true,
                     Err(e) => {
                         if e.kind() != std::io::ErrorKind::NotFound {
@@ -8766,7 +8827,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // meta.json that vanished or went corrupt in the window takes the
         // same rollback; the NEXT removal attempt reports it properly
         // through the #276 guards above.
-        let still_ours = matches!(fs::read_to_string(&meta_path), Ok(now) if now == meta_content);
+        let still_ours = matches!(read_meta(), Ok(now) if now == meta_content);
         if !still_ours {
             return Ok(RemovalAttempt::Done(None));
         }
@@ -8837,7 +8898,31 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             |row| row.get(0),
         )?;
 
-        if republished == 0 {
+        #[cfg(unix)]
+        if republished == 0
+            && let Some((store, key, entry)) = &pinned_entry
+        {
+            anyhow::ensure!(
+                store.fstatat_nofollow(key)?.identity == entry.identity(),
+                "cache entry {cache_key} moved during eviction"
+            );
+            for name in entry.read_dir_names()? {
+                let stat = entry.fstatat_nofollow(&name)?;
+                anyhow::ensure!(
+                    entry.unlink_file_checked(&name, stat.identity)?,
+                    "unsafe child in cache entry {cache_key}"
+                );
+            }
+            anyhow::ensure!(
+                store.remove_empty_dir_checked(key, entry.identity())?,
+                "cache entry {cache_key} moved during eviction"
+            );
+        }
+        #[cfg(unix)]
+        let path_cleanup = pinned_entry.is_none();
+        #[cfg(not(unix))]
+        let path_cleanup = true;
+        if republished == 0 && path_cleanup {
             // Remove the entry directory (just meta.json in new format, may
             // have artifacts in legacy entries). Windows can surface external
             // interference as delete-pending errors (sharing violations from
@@ -8898,6 +8983,29 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 let blob = self.blob_path(&hash);
                 let disk =
                     crate::filesystem::blob_reclaimable_bytes(&blob).unwrap_or(size.max(0) as u64);
+                #[cfg(unix)]
+                if let Some(store) = pinned_store {
+                    let Some(blobs) = store.open_child_dir(c"blobs")? else {
+                        continue;
+                    };
+                    let shard = std::ffi::CString::new(&hash[..2])?;
+                    let Some(shard) = blobs.open_child_dir(&shard)? else {
+                        continue;
+                    };
+                    let name = std::ffi::CString::new(hash.as_str())?;
+                    let stat = match shard.fstatat_nofollow(&name) {
+                        Ok(stat) => stat,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    };
+                    anyhow::ensure!(
+                        shard.unlink_file_checked(&name, stat.identity)?,
+                        "unsafe blob during eviction"
+                    );
+                } else {
+                    unlink_blob(&blob);
+                }
+                #[cfg(not(unix))]
                 unlink_blob(&blob);
                 reclaim.freed_bytes += size.max(0) as u64;
                 reclaim.disk_bytes_reclaimed += disk;

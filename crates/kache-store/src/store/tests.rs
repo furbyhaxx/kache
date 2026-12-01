@@ -17112,6 +17112,52 @@ fn evict_pressure_batch_refuses_symlinked_entry_dir_and_blobs_dir() {
         )
         .unwrap();
 
+    let hash = blake3::hash(b"payload").to_hex().to_string();
+    let blob = store.blob_path(&hash);
+    let shard = blob.parent().unwrap();
+    let original_shard = shard.with_extension("saved");
+    let outside_shard = tempfile::tempdir().unwrap();
+    let outside_blob = outside_shard.path().join(&hash);
+    fs::write(&outside_blob, b"keep").unwrap();
+    let pinned = store.validate_store_layout_pinned().unwrap().unwrap();
+    let result = store.remove_entry_guarded_impl(
+        &key,
+        Some(Duration::from_secs(12 * 3600)),
+        Some(&pinned),
+        || {},
+        || {
+            fs::rename(shard, &original_shard).unwrap();
+            std::os::unix::fs::symlink(outside_shard.path(), shard).unwrap();
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read(&outside_blob).unwrap(), b"keep");
+
+    fs::remove_file(shard).unwrap();
+    fs::rename(&original_shard, shard).unwrap();
+    fs::write(&src, b"payload").unwrap();
+    store
+        .put(
+            &key,
+            "crate9",
+            &["lib".into()],
+            &[],
+            "host",
+            "dev",
+            &[(src.clone(), "lib.rlib".into())],
+            "",
+            "",
+        )
+        .unwrap();
+    fs::remove_file(&src).unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE entries SET last_accessed = datetime('now', '-24 hours') WHERE cache_key = ?1",
+            params![key],
+        )
+        .unwrap();
+
     // Swap the entry directory for a symlink pointing outside the store.
     let outside = tempfile::tempdir().unwrap();
     let victim = outside.path().join("keep.txt");

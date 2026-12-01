@@ -652,6 +652,11 @@ fn after_store_with(
     spawn_worker: impl FnOnce(&Config),
 ) {
     let _trace = crate::phase_trace::phase("auto_gc_check");
+    #[cfg(target_os = "linux")]
+    if crate::reclaim::replaces_legacy() && failure.is_some_and(is_storage_full) {
+        crate::reclaim::hint(config);
+        return;
+    }
     if !config.automatic_maintenance_allowed() {
         return;
     }
@@ -673,13 +678,13 @@ fn after_store_with(
 /// context chain: `ENOSPC` from a file, or `SQLITE_FULL` from the index.
 fn is_storage_full(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::StorageFull)
-            || cause
-                .downcast_ref::<rusqlite::Error>()
-                .and_then(rusqlite::Error::sqlite_error_code)
-                == Some(rusqlite::ErrorCode::DiskFull)
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            io.kind() == std::io::ErrorKind::StorageFull
+                || cfg!(unix) && io.kind() == std::io::ErrorKind::QuotaExceeded
+        }) || cause
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code)
+            == Some(rusqlite::ErrorCode::DiskFull)
     })
 }
 
@@ -737,6 +742,11 @@ fn auto_gc_worker_command(exe: &Path) -> std::process::Command {
 /// Spawn a fully detached `kache gc`. Never waits on the child; stdio is null
 /// so it cannot pollute the compiler's output streams.
 fn spawn_auto_gc_worker(config: &Config) {
+    #[cfg(target_os = "linux")]
+    if crate::reclaim::replaces_legacy() {
+        crate::reclaim::hint(config);
+        return;
+    }
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {

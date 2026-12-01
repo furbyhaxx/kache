@@ -88,6 +88,10 @@ mod unix_cli {
                 Ok(adoption.id)
             },
         )?;
+        #[cfg(target_os = "linux")]
+        if !dry_run {
+            crate::reclaim::evidence(config);
+        }
 
         if json {
             crate::machine::emit("targets-provision", &report, Vec::new())?;
@@ -605,6 +609,13 @@ mod unix_cli {
             .current_dir(&cwd)
             .status()
             .with_context(|| format!("spawning leased command {}", command[0].to_string_lossy()))?;
+        #[cfg(target_os = "linux")]
+        {
+            drop(_backing);
+            drop(_cleanup_lease);
+            drop(_lease);
+            crate::reclaim::evidence(config);
+        }
         if !status.success() {
             anyhow::bail!("leased command exited with {status}");
         }
@@ -631,7 +642,17 @@ mod unix_cli {
             ),
             None => (config.cache_dir.clone(), false),
         };
+        #[cfg(target_os = "linux")]
+        let reclaim = crate::reclaim::configured()?;
+        #[cfg(not(target_os = "linux"))]
+        let reclaim: Option<()> = None;
         let policy = PressurePolicy::default();
+        #[cfg(target_os = "linux")]
+        let policy = reclaim.map_or(policy, |settings| PressurePolicy {
+            start_utilization_pct: settings.start_used_percent,
+            target_utilization_pct: settings.stop_used_percent,
+            min_headroom_bytes: 0,
+        });
         let snapshot = measure(&measure_path, policy, expect_btrfs)
             .with_context(|| format!("measuring volume pressure at {}", measure_path.display()))?;
         let quota_mode = if expect_btrfs || !snapshot.qgroups.is_empty() {
@@ -642,7 +663,7 @@ mod unix_cli {
 
         let mut eligible_victims = Vec::new();
         let mut blocked_victims = Vec::new();
-        if let Some(storage) = &managed {
+        if let Some(storage) = &managed.filter(|_| reclaim.is_none()) {
             let env = captured_env();
             if let Ok(registry) = Registry::open_xdg(&env, storage) {
                 let now = SystemTime::now()
@@ -673,6 +694,9 @@ mod unix_cli {
             #[derive(serde::Serialize)]
             struct Body {
                 policy: PressurePolicy,
+                #[cfg(target_os = "linux")]
+                #[serde(skip_serializing_if = "Option::is_none")]
+                reclaim: Option<&'static crate::reclaim::Policy>,
                 quota_mode: Option<BtrfsQuotaMode>,
                 snapshot: crate::managed_targets::pressure::PressureSnapshot,
                 eligible_victims: Vec<crate::managed_targets::reconcile::BackingLifecycle>,
@@ -682,6 +706,8 @@ mod unix_cli {
                 "pressure-status",
                 Body {
                     policy,
+                    #[cfg(target_os = "linux")]
+                    reclaim,
                     quota_mode,
                     snapshot,
                     eligible_victims,
@@ -717,18 +743,25 @@ mod unix_cli {
                 None => {}
             }
             println!("  qgroup-health: {:?}", snapshot.qgroup_health);
-            println!(
-                "  hysteresis: start={}% target={}% min-headroom={} MiB",
-                policy.start_utilization_pct,
-                policy.target_utilization_pct,
-                policy.min_headroom_bytes >> 20
-            );
-            println!("  state: {:?}", snapshot.state);
-            println!(
-                "  managed-victims: eligible={} blocked={}",
-                eligible_victims.len(),
-                blocked_victims.len()
-            );
+            if reclaim.is_some() {
+                println!(
+                    "  reclaim: start={}% stop={}%; see kache reclaim --dry-run",
+                    policy.start_utilization_pct, policy.target_utilization_pct
+                );
+            } else {
+                println!(
+                    "  hysteresis: start={}% target={}% min-headroom={} MiB",
+                    policy.start_utilization_pct,
+                    policy.target_utilization_pct,
+                    policy.min_headroom_bytes >> 20
+                );
+                println!("  state: {:?}", snapshot.state);
+                println!(
+                    "  managed-victims: eligible={} blocked={}",
+                    eligible_victims.len(),
+                    blocked_victims.len()
+                );
+            }
         }
         Ok(())
     }

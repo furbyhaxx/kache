@@ -94,6 +94,10 @@ fn keep_recovering(floor: u64, elapsed: Duration, usage: Option<VolumeUsage>) ->
 /// Cheap check shared by wrappers and collectors. An unreadable timestamp
 /// or volume skips recovery. The collector checks again under `gc.lock`.
 pub(crate) fn wanted(config: &Config) -> bool {
+    #[cfg(target_os = "linux")]
+    if crate::reclaim::replaces_legacy() {
+        return false;
+    }
     if !config.auto_gc || config.auto_recover_min_free_bytes == 0 {
         return false;
     }
@@ -110,6 +114,10 @@ pub(crate) fn wanted(config: &Config) -> bool {
 /// done while another collector owns this store. Never propagates a failure
 /// to the build that asked for recovery.
 pub(crate) fn run(config: &Config) {
+    #[cfg(target_os = "linux")]
+    if crate::reclaim::replaces_legacy() {
+        return;
+    }
     if let Err(error) = recover(config) {
         tracing::warn!(store = %config.cache_dir.display(), "disk recovery failed: {error:#}");
     }

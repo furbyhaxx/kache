@@ -10,7 +10,7 @@ mod tests {
 
     type AdmissionHook = Box<dyn FnOnce(&Path)>;
     thread_local! {
-        static WHILE_ADMITTING: std::cell::Cell<Option<AdmissionHook>> = const { std::cell::Cell::new(None) };
+        pub(super) static WHILE_ADMITTING: std::cell::Cell<Option<AdmissionHook>> = const { std::cell::Cell::new(None) };
     }
 
     pub(super) fn while_admitting(path: &Path) {

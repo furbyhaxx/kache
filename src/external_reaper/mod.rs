@@ -21,7 +21,6 @@ mod pressure_tests;
 
 /// Candidate target backing evaluated for local pressure reclamation.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct PressureCandidate {
     pub(crate) token: String,
     pub(crate) path: PathBuf,
@@ -30,6 +29,10 @@ pub(crate) struct PressureCandidate {
     pub(crate) last_use_secs: u64,
     pub(crate) orphaned: bool,
     pub(crate) blocked: Option<String>,
+    #[serde(default)]
+    pub(crate) inventory_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) eligible_in_secs: Option<u64>,
 }
 
 pub(crate) fn is_quarantine_name(name: &std::ffi::OsStr) -> bool {
@@ -41,7 +44,6 @@ pub(crate) fn is_quarantine_name(name: &std::ffi::OsStr) -> bool {
 ///
 /// When `observe` is `false`, performs no mutations (including generation records,
 /// recovery, or lock-file creation).
-#[allow(dead_code)]
 pub(crate) fn pressure_candidates(
     config: &Config,
     mount: &Path,
@@ -63,7 +65,6 @@ pub(crate) fn pressure_candidates(
 ///
 /// Returns `Ok(true)` when the target was cleared, `Ok(false)` when the token is
 /// unknown/stale or the target is currently blocked or empty.
-#[allow(dead_code)]
 pub(crate) fn pressure_apply(
     config: &Config,
     mount: &Path,
@@ -83,7 +84,6 @@ pub(crate) fn pressure_apply(
 
 /// Warm local target generation records and recover verified interrupted quarantines
 /// under `mount` without byte-size walks, procfs scans, or deletion.
-#[allow(dead_code)]
 pub(crate) fn pressure_observe(config: &Config, mount: &Path) -> anyhow::Result<usize> {
     #[cfg(target_os = "linux")]
     {

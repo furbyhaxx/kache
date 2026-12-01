@@ -136,6 +136,8 @@ fn generation_boundary_protects_under_six_hours_and_clears_at_six_hours() {
         pressure_candidates_at(&f.config, &f.mount, SIX_HOURS, false, before_boundary).unwrap();
     assert_eq!(young.len(), 1);
     assert_eq!(young[0].generation_age_secs, 6 * 3600 - 1);
+    assert!(!young[0].inventory_incomplete);
+    assert_eq!(young[0].eligible_in_secs, Some(1));
     let block = young[0].blocked.as_deref().expect("must be age-blocked");
     assert!(
         block.contains("too young") && block.contains("eligible in 1s"),
@@ -164,6 +166,8 @@ fn generation_boundary_protects_under_six_hours_and_clears_at_six_hours() {
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].generation_age_secs, 6 * 3600);
     assert_eq!(ready[0].blocked, None);
+    assert!(!ready[0].inventory_incomplete);
+    assert_eq!(ready[0].eligible_in_secs, None);
 
     assert!(
         pressure_apply_at(&f.config, &f.mount, SIX_HOURS, &ready[0].token, at_boundary).unwrap()
@@ -505,6 +509,8 @@ fn pressure_observe_warms_generation_and_recovers_verified_quarantine_without_de
     // Read-only preview reports the interrupted quarantine as blocked without mutating.
     let preview = pressure_candidates_at(&f.config, &f.mount, SIX_HOURS, false, now).unwrap();
     assert_eq!(preview.len(), 1);
+    assert!(preview[0].inventory_incomplete);
+    assert_eq!(preview[0].eligible_in_secs, None);
     assert!(
         preview[0]
             .blocked
@@ -523,4 +529,33 @@ fn pressure_observe_warms_generation_and_recovers_verified_quarantine_without_de
             .exists()
     );
     assert!(f.config.runtime_dir.join("target-generations").is_dir());
+}
+
+#[test]
+fn replaced_backing_identity_marks_inventory_incomplete() {
+    let f = PressureFixture::new();
+    let origin = f.generation_origin();
+    let origin_secs = origin.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let now = UNIX_EPOCH + Duration::from_secs(origin_secs + 7 * 3600);
+
+    // Replace the adopted backing directory at the same path with a new inode.
+    fs::remove_dir_all(&f.target).unwrap();
+    populate_target(&f.target, b"impostor backing");
+
+    let preview = pressure_candidates_at(&f.config, &f.mount, SIX_HOURS, false, now).unwrap();
+    assert_eq!(preview.len(), 1);
+    assert!(preview[0].inventory_incomplete);
+    assert_eq!(preview[0].eligible_in_secs, None);
+    assert!(
+        preview[0]
+            .blocked
+            .as_deref()
+            .is_some_and(|b| b.contains("identity verification failed"))
+    );
+    assert!(!pressure_apply_at(&f.config, &f.mount, SIX_HOURS, &preview[0].token, now).unwrap());
+    assert!(
+        f.target
+            .join("debug/deps/libdemo-0123456789abcdef.rlib")
+            .exists()
+    );
 }

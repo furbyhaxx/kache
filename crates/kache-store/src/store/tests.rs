@@ -16845,3 +16845,236 @@ fn eviction_horizon_public_api_reads_existing_observations_without_writes() {
         1
     );
 }
+
+#[test]
+fn evict_pressure_batch_respects_12h_age_ranking_and_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let work = tempfile::tempdir().unwrap();
+
+    let put_entry = |key: &str, payload: &[u8], age_hours: i64, hits: i64| {
+        let src = work.path().join(format!("{key}.rlib"));
+        fs::write(&src, payload).unwrap();
+        store
+            .put(
+                key,
+                key,
+                &["lib".into()],
+                &[],
+                "host",
+                "dev",
+                &[(src.clone(), format!("{key}.rlib"))],
+                "",
+                "",
+            )
+            .unwrap();
+        // Remove the build copy so blobs are private to the store.
+        fs::remove_file(&src).unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE entries SET last_accessed = datetime('now', ?1), hit_count = ?2 WHERE cache_key = ?3",
+                params![format!("-{age_hours} hours"), hits, key],
+            )
+            .unwrap();
+    };
+
+    let young_key = "a".repeat(64);
+    let cold_large_key = "b".repeat(64);
+    let cold_small_hot_key = "c".repeat(64);
+
+    put_entry(&young_key, &vec![1u8; 64 * 1024], 11, 0);
+    put_entry(&cold_large_key, &vec![2u8; 32 * 1024], 14, 0);
+    put_entry(&cold_small_hot_key, &vec![3u8; 4 * 1024], 14, 10);
+
+    let min_age = Duration::from_secs(12 * 3600);
+
+    // Zero budgets cannot establish exhaustion.
+    let zero_bytes = store.evict_pressure_batch(min_age, 0, 10).unwrap();
+    assert!(!zero_bytes.exhausted);
+    assert_eq!(zero_bytes.removed_entries, 0);
+    let zero_entries = store.evict_pressure_batch(min_age, 1024, 0).unwrap();
+    assert!(!zero_entries.exhausted);
+    assert_eq!(zero_entries.removed_entries, 0);
+
+    // First bounded batch (max_entries = 1): evicts highest-priority cold entry (`cold_large_key`).
+    let first = store.evict_pressure_batch(min_age, u64::MAX, 1).unwrap();
+    assert_eq!(first.removed_entries, 1);
+    assert_eq!(first.removed_bytes, 32 * 1024);
+    assert!(!first.exhausted);
+    assert!(!first.busy);
+    assert!(store.get(&cold_large_key).unwrap().is_none());
+    assert!(store.get(&cold_small_hot_key).unwrap().is_some());
+    assert!(store.get(&young_key).unwrap().is_some());
+
+    // Restore `last_accessed` on `cold_small_hot_key` since `get()` bumped it.
+    store
+        .db
+        .execute(
+            "UPDATE entries SET last_accessed = datetime('now', '-14 hours') WHERE cache_key = ?1",
+            params![cold_small_hot_key],
+        )
+        .unwrap();
+
+    // Second batch drains the remaining eligible cold entry and reports exhausted.
+    let second = store.evict_pressure_batch(min_age, u64::MAX, 4).unwrap();
+    assert_eq!(second.removed_entries, 1);
+    assert_eq!(second.removed_bytes, 4 * 1024);
+    assert!(second.exhausted);
+    assert!(!second.busy);
+    assert!(store.get(&young_key).unwrap().is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn evict_pressure_batch_enforces_pins_and_reprobes_shared_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let work = tempfile::tempdir().unwrap();
+
+    let put_aged = |key: &str, payload: &[u8]| -> PathBuf {
+        let src = work.path().join(format!("{key}.rlib"));
+        fs::write(&src, payload).unwrap();
+        store
+            .put(
+                key,
+                key,
+                &["lib".into()],
+                &[],
+                "host",
+                "dev",
+                &[(src.clone(), format!("{key}.rlib"))],
+                "",
+                "",
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE entries SET last_accessed = datetime('now', '-24 hours') WHERE cache_key = ?1",
+                params![key],
+            )
+            .unwrap();
+        src
+    };
+
+    let upload_key = "1".repeat(64);
+    let imported_key = "2".repeat(64);
+    let shared_key = "3".repeat(64);
+
+    let upload_src = put_aged(&upload_key, b"upload-pinned-bytes");
+    fs::remove_file(&upload_src).unwrap();
+    fs::create_dir_all(config.upload_spool_dir()).unwrap();
+    fs::write(
+        config.upload_spool_dir().join(format!("{upload_key}.json")),
+        b"{}",
+    )
+    .unwrap();
+
+    let imported_src = put_aged(&imported_key, b"import-pinned-bytes");
+    fs::remove_file(&imported_src).unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE entries SET imported_at = unixepoch() WHERE cache_key = ?1",
+            params![imported_key],
+        )
+        .unwrap();
+
+    let shared_src = put_aged(&shared_key, b"shared-with-target-dir");
+    fs::remove_file(&shared_src).unwrap();
+    // Hardlink the stored blob to an external file to guarantee an external retainer
+    // regardless of whether the test filesystem supports CoW reflinks.
+    let meta: EntryMeta = serde_json::from_str(
+        &fs::read_to_string(store.entry_dir(&shared_key).join("meta.json")).unwrap(),
+    )
+    .unwrap();
+    let blob_path = store.blob_path(&meta.files[0].hash);
+    let external_link = dir.path().join("external-target-copy.rlib");
+    fs::hard_link(&blob_path, &external_link).unwrap();
+
+    let min_age = Duration::from_secs(12 * 3600);
+
+    // Read-only preview sees 0 eligible, 2 pinned, 1 shared, without mutating SQLite.
+    let reader = Store::open_read_only(&config).unwrap();
+    let changes_before = reader.db.total_changes();
+    let preview = reader.preview_pressure_eviction(min_age).unwrap();
+    assert_eq!(reader.db.total_changes(), changes_before);
+    assert_eq!(preview.eligible_entries, 0);
+    assert_eq!(preview.skipped_pinned, 2);
+    assert_eq!(preview.skipped_shared, 1);
+
+    // First batch: all 3 are retained (2 pinned, 1 externally shared) -> exhausted.
+    let first = store.evict_pressure_batch(min_age, u64::MAX, 16).unwrap();
+    assert_eq!(first.removed_entries, 0);
+    assert_eq!(first.skipped_pinned, 2);
+    assert_eq!(first.skipped_shared, 1);
+    assert!(first.exhausted);
+
+    // Simulate target removal: unlink the external hardlink so the blob is now private.
+    fs::remove_file(&external_link).unwrap();
+
+    // Next batch reprobes sharing and evicts the newly private entry while keeping pinned ones.
+    let second = store.evict_pressure_batch(min_age, u64::MAX, 16).unwrap();
+    assert_eq!(second.removed_entries, 1);
+    assert_eq!(second.removed_bytes, b"shared-with-target-dir".len() as u64);
+    assert_eq!(second.skipped_pinned, 2);
+    assert_eq!(second.skipped_shared, 0);
+    assert!(second.exhausted);
+}
+
+#[test]
+fn sweep_stale_staging_dir_is_bounded_symlink_safe_and_counts_zero_byte_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let staging = dir.path().join("staging");
+    fs::create_dir_all(&staging).unwrap();
+
+    let zero_file = staging.join("zero.tmp");
+    let stale_file = staging.join("stale.tmp");
+    let young_file = staging.join("young.tmp");
+    fs::write(&zero_file, b"").unwrap();
+    fs::write(&stale_file, b"abandoned").unwrap();
+    fs::write(&young_file, b"active").unwrap();
+
+    let old = filetime::FileTime::from_unix_time(100, 0);
+    filetime::set_file_mtime(&zero_file, old).unwrap();
+    filetime::set_file_mtime(&stale_file, old).unwrap();
+
+    #[cfg(unix)]
+    {
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, b"keep").unwrap();
+        filetime::set_file_mtime(&outside, old).unwrap();
+        std::os::unix::fs::symlink(&outside, staging.join("link.tmp")).unwrap();
+
+        let symlinked_staging = dir.path().join("staging-link");
+        std::os::unix::fs::symlink(&staging, &symlinked_staging).unwrap();
+        assert!(sweep_stale_staging_dir(&symlinked_staging, Duration::from_secs(3600), 4).is_err());
+    }
+
+    let min_age = Duration::from_secs(3600);
+    let preview = preview_stale_staging_dir(&staging, min_age).unwrap();
+    assert_eq!(preview.eligible_entries, 2);
+    assert_eq!(preview.eligible_bytes, b"abandoned".len() as u64);
+    assert_eq!(preview.skipped_young, 1);
+
+    let first = sweep_stale_staging_dir(&staging, min_age, 1).unwrap();
+    assert_eq!(first.removed_entries, 1);
+    assert!(!first.exhausted);
+
+    let second = sweep_stale_staging_dir(&staging, min_age, 4).unwrap();
+    assert_eq!(second.removed_entries, 1);
+    assert!(second.exhausted);
+    assert_eq!(
+        first.removed_bytes + second.removed_bytes,
+        b"abandoned".len() as u64
+    );
+    assert!(young_file.exists());
+    #[cfg(unix)]
+    {
+        assert!(dir.path().join("outside.txt").exists());
+        assert!(fs::symlink_metadata(staging.join("link.tmp")).is_ok());
+    }
+}

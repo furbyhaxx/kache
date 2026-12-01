@@ -2,7 +2,11 @@
  * Human-readable formatting for Kache status/preview and leased execution outputs.
  */
 
-import type { ReclaimPreviewReport } from "./contract.ts";
+import {
+  type ReclaimPreviewReport,
+  type ReclaimTargetCandidate,
+  sampleHeadroomBytes,
+} from "./contract.ts";
 import type { LeasedExecResult, ReclaimPreviewOutcome, TargetStatusMatch } from "./kache-cli.ts";
 
 function formatDuration(seconds: number): string {
@@ -23,6 +27,19 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
+function normalizePath(value: string): string {
+  return value.length > 1 && value.endsWith("/") ? value.slice(0, -1) : value;
+}
+
+function findMatchingCandidate(
+  backingPath: string,
+  preview?: ReclaimPreviewOutcome,
+): ReclaimTargetCandidate | undefined {
+  if (preview?.kind !== "available") return undefined;
+  const target = normalizePath(backingPath);
+  return preview.report.targets.find((item) => normalizePath(item.path) === target);
+}
+
 /** Formats read-only target status and optional reclaim preview for display. */
 export function formatTargetStatus(
   match: TargetStatusMatch,
@@ -34,6 +51,7 @@ export function formatTargetStatus(
 
   if (match.backing) {
     const b = match.backing;
+    const candidate = findMatchingCandidate(b.backing, preview);
     lines.push(
       `Backing:  ${b.backing} (${b.exists ? "present" : "missing"}, class=${b.backingClass})`,
     );
@@ -44,8 +62,13 @@ export function formatTargetStatus(
       const heldFor = nowUnix > lease.since ? formatDuration(nowUnix - lease.since) : "0s";
       lines.push(`  - lease pid=${lease.pid} label=${lease.what} held=${heldFor}`);
     }
-    if (b.generationAgeSeconds !== null) {
-      lines.push(`Age:      ${formatDuration(b.generationAgeSeconds)}`);
+    if (candidate) {
+      lines.push(
+        `Generation: age=${formatDuration(candidate.generationAgeSecs)}, last_use=${formatDuration(candidate.lastUseSecs)} ago, est=${formatBytes(candidate.estimatedBytes)}, orphaned=${candidate.orphaned}`,
+      );
+      lines.push(
+        `Admission:  ${candidate.blocked === null ? "eligible at preview" : `blocked — ${candidate.blocked}`}`,
+      );
     } else if (b.nextEligibleUnix !== null) {
       const remaining = b.nextEligibleUnix - nowUnix;
       lines.push(
@@ -53,10 +76,14 @@ export function formatTargetStatus(
           ? `Eligible: in ${formatDuration(remaining)} (unix ${b.nextEligibleUnix})`
           : `Eligible: window reached (unix ${b.nextEligibleUnix})`,
       );
+      lines.push(
+        `Status:   ${b.eligibleForReap ? "eligible" : "protected"} — ${b.reason || "no reason reported"}`,
+      );
+    } else {
+      lines.push(
+        `Status:   ${b.eligibleForReap ? "eligible" : "protected"} — ${b.reason || "no reason reported"}`,
+      );
     }
-    lines.push(
-      `Reclaim:  ${b.eligibleForReap ? "eligible" : "protected"} — ${b.reason || "no reason reported"}`,
-    );
   } else if (match.consumer) {
     lines.push(
       `Namespace: ${match.consumer.namespace} (state=${match.consumer.state}; backing not listed)`,
@@ -83,26 +110,49 @@ export function formatTargetStatus(
 
 function formatReclaimPreviewLines(report: ReclaimPreviewReport): string[] {
   const lines: string[] = [];
-  const vol = report.limitingVolume ? ` on ${report.limitingVolume}` : "";
-  lines.push(`Reclaim preview: outcome=${report.outcome}${vol}`);
-  if (report.beforeHeadroomBytes !== null || report.afterHeadroomBytes !== null) {
-    const before =
-      report.beforeHeadroomBytes !== null ? formatBytes(report.beforeHeadroomBytes) : "?";
-    const after = report.afterHeadroomBytes !== null ? formatBytes(report.afterHeadroomBytes) : "?";
-    lines.push(`  headroom: ${before} -> ${after}`);
-  }
-  if (report.estimatedReclaimableBytes !== null) {
-    lines.push(`  estimated reclaimable: ${formatBytes(report.estimatedReclaimableBytes)}`);
-  }
-  if (report.shortfallBytes !== null && report.shortfallBytes > 0) {
-    lines.push(`  shortfall: ${formatBytes(report.shortfallBytes)}`);
-  }
-  if (report.skipped.length > 0) {
-    lines.push(`  skipped: ${report.skipped.length} path(s)`);
-    for (const item of report.skipped.slice(0, 5)) {
-      lines.push(`    - ${item.path}: ${item.reason}`);
+
+  if (report.before === null || report.after === null) {
+    lines.push(
+      `Reclaim preview: outcome=${report.outcome} (local-only fallback; headroom/goal unavailable)`,
+    );
+  } else {
+    const quota = report.before.limitingQuota ? ` (${report.before.limitingQuota})` : "";
+    lines.push(`Reclaim preview: outcome=${report.outcome} on ${report.before.volume}${quota}`);
+    const beforeHeadroom = sampleHeadroomBytes(report.before);
+    const afterHeadroom = sampleHeadroomBytes(report.after);
+    const quotaUsed = `${formatBytes(report.before.quotaUsedBytes)} / ${formatBytes(report.before.limitBytes)}`;
+    lines.push(
+      `  headroom: ${formatBytes(beforeHeadroom)} -> ${formatBytes(afterHeadroom)} (quota used ${quotaUsed}, fs free ${formatBytes(report.before.filesystemFreeBytes)})`,
+    );
+    if (report.remainingBytes !== null) {
+      lines.push(`  remaining deficit: ${formatBytes(report.remainingBytes)}`);
+    }
+    if (report.estimatedTargetBytes !== null) {
+      lines.push(`  eligible target estimate: ${formatBytes(report.estimatedTargetBytes)}`);
+    }
+    if (report.cacheBytesEvicted !== null && report.cacheBytesEvicted > 0) {
+      lines.push(`  cache bytes evicted: ${formatBytes(report.cacheBytesEvicted)}`);
     }
   }
+
+  const eligible = report.targets.filter((t) => t.blocked === null);
+  const blocked = report.targets.filter((t) => t.blocked !== null);
+  if (report.targets.length > 0) {
+    lines.push(`  targets: ${eligible.length} eligible, ${blocked.length} blocked`);
+    for (const item of blocked.slice(0, 5)) {
+      lines.push(
+        `    - ${item.path}: ${item.blocked} (age ${formatDuration(item.generationAgeSecs)})`,
+      );
+    }
+  }
+
+  if (report.notes.length > 0) {
+    lines.push("  notes / missing scopes:");
+    for (const note of report.notes) {
+      lines.push(`    - ${note}`);
+    }
+  }
+
   return lines;
 }
 

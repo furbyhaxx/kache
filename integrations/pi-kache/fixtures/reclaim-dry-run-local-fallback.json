@@ -1,0 +1,21 @@
+{
+  "outcome": "preview",
+  "goal": null,
+  "before": null,
+  "after": null,
+  "remaining_bytes": null,
+  "targets": [
+    {
+      "token": "tok-worker",
+      "path": "/mnt/cache/target/furbyhaxx/demo/feat/worker",
+      "estimated_bytes": 10737418240,
+      "generation_age_secs": 14400,
+      "last_use_secs": 120,
+      "orphaned": false,
+      "blocked": "generation age 4h0m < 6h0m"
+    }
+  ],
+  "notes": [
+    "only this user's target inventory is available; headroom unverified: coordinator socket unavailable"
+  ]
+}

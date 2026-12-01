@@ -233,7 +233,10 @@ describe("registerKacheAdapter", () => {
       { cwd: workdir },
     );
     expect(statusResult?.isError).toBeUndefined();
-    expect(statusResult?.content[0]?.text).toContain("Reclaim preview: outcome=partial on @build");
+    expect(statusResult?.content[0]?.text).toContain(
+      "Reclaim preview: outcome=preview on /mnt/cache (0/258 (@build))",
+    );
+    expect(statusResult?.content[0]?.text).toContain("notes / missing scopes:");
 
     const notifications: string[] = [];
     const cmd = harness.commands.get("kache-status");

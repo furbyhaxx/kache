@@ -1,28 +1,58 @@
 {
-  "schema_version": 1,
-  "command": "reclaim",
-  "success": true,
-  "report": {
-    "dry_run": true,
-    "outcome": "partial",
-    "limiting_volume": "@build",
-    "goal_bytes": 214748364800,
-    "before_headroom_bytes": 107374182400,
-    "after_headroom_bytes": 171798691840,
-    "estimated_reclaimable_bytes": 64424509440,
-    "cache_bytes_evicted": 0,
-    "shortfall_bytes": 42949672960,
-    "skipped": [
-      {
-        "path": "/mnt/cache/target/furbyhaxx/demo/dev",
-        "reason": "active lease held by pid 12345",
-        "next_eligible_unix": null
-      },
-      {
-        "path": "/mnt/cache/target/furbyhaxx/demo/feat/worker",
-        "reason": "young generation (age < 6h)",
-        "next_eligible_unix": 1796130000
-      }
-    ]
-  }
+  "outcome": "preview",
+  "goal": {
+    "quota_free_bytes": 214748364800,
+    "filesystem_free_bytes": 68719476736
+  },
+  "before": {
+    "volume": "/mnt/cache",
+    "limiting_quota": "0/258 (@build)",
+    "limit_bytes": 429496729600,
+    "quota_used_bytes": 322122547200,
+    "filesystem_free_bytes": 161061273600,
+    "filesystem_capacity_bytes": 966367641600
+  },
+  "after": {
+    "volume": "/mnt/cache",
+    "limiting_quota": "0/258 (@build)",
+    "limit_bytes": 429496729600,
+    "quota_used_bytes": 322122547200,
+    "filesystem_free_bytes": 161061273600,
+    "filesystem_capacity_bytes": 966367641600
+  },
+  "measured_headroom_change": 0,
+  "remaining_bytes": 107374182400,
+  "estimated_target_bytes": 64424509440,
+  "reclaimed_targets": [],
+  "targets": [
+    {
+      "token": "tok-dev",
+      "path": "/mnt/cache/target/furbyhaxx/demo/dev",
+      "estimated_bytes": 21474836480,
+      "generation_age_secs": 36000,
+      "last_use_secs": 50,
+      "orphaned": false,
+      "blocked": "active lease held by pid 12345"
+    },
+    {
+      "token": "tok-worker",
+      "path": "/mnt/cache/target/furbyhaxx/demo/feat/worker",
+      "estimated_bytes": 10737418240,
+      "generation_age_secs": 14400,
+      "last_use_secs": 120,
+      "orphaned": false,
+      "blocked": "generation age 4h0m < 6h0m"
+    },
+    {
+      "token": "tok-old",
+      "path": "/mnt/cache/target/furbyhaxx/demo/old/branch",
+      "estimated_bytes": 64424509440,
+      "generation_age_secs": 86400,
+      "last_use_secs": 86400,
+      "orphaned": true,
+      "blocked": null
+    }
+  ],
+  "cache_bytes_evicted": 0,
+  "notes": ["preview includes only this user's target inventory"]
 }

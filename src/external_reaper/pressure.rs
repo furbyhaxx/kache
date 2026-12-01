@@ -108,7 +108,7 @@ impl ProfileLocks {
     fn acquire(root: &Path) -> anyhow::Result<Option<Self>> {
         let mut profiles = Vec::new();
         discover_profile_dirs(root, Path::new(""), 0, &mut profiles)?;
-        let mut held = Vec::with_capacity(profiles.len());
+        let mut held = Self(Vec::with_capacity(profiles.len()));
         for relative in profiles {
             let dir = root.join(&relative);
             let meta = match fs::symlink_metadata(&dir) {
@@ -148,14 +148,14 @@ impl ProfileLocks {
                     }
                 }
             }
-            held.push(HeldProfile {
+            held.0.push(HeldProfile {
                 relative,
                 dev: meta.dev(),
                 ino: meta.ino(),
                 locks,
             });
         }
-        Ok(Some(Self(held)))
+        Ok(Some(held))
     }
 
     fn descriptors(&self) -> Vec<RawFd> {
@@ -387,26 +387,35 @@ fn load_observations_readonly(config: &Config) -> Vec<ExternalTargetObservation>
         .unwrap_or_default()
 }
 
+struct ManagedContext {
+    backings: HashMap<PathBuf, ManagedBackingMeta>,
+    generation_dir: Option<PathBuf>,
+}
+
 fn load_managed_context(
     mount_canon: &Path,
     mount_dev: u64,
     now_secs: u64,
-) -> HashMap<PathBuf, ManagedBackingMeta> {
-    let mut map = HashMap::new();
+    create_registry: bool,
+) -> ManagedContext {
+    let mut ctx = ManagedContext {
+        backings: HashMap::new(),
+        generation_dir: None,
+    };
     let Ok(Some(policy)) = Config::managed_storage() else {
-        return map;
+        return ctx;
     };
     if !policy.enabled {
-        return map;
+        return ctx;
     }
     let Ok(policy_mount) = fs::canonicalize(&policy.mount) else {
-        return map;
+        return ctx;
     };
     let Ok(policy_meta) = fs::metadata(&policy_mount) else {
-        return map;
+        return ctx;
     };
     if policy_mount != mount_canon || policy_meta.dev() != mount_dev {
-        return map;
+        return ctx;
     }
 
     let env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
@@ -419,15 +428,19 @@ fn load_managed_context(
                 .map(|p| PathBuf::from(p).join(".local/state"))
         });
     let Some(state_home) = state_home else {
-        return map;
+        return ctx;
     };
     // Never let Registry::open create directories during read-only preview.
-    if !state_home.join("kache/managed-targets").is_dir() {
-        return map;
+    if !create_registry && !state_home.join("kache/managed-targets").is_dir() {
+        return ctx;
     }
     let Ok(registry) = Registry::open_xdg(&env, &policy) else {
-        return map;
+        return ctx;
     };
+    ctx.generation_dir = registry
+        .lease_root()
+        .parent()
+        .map(|root| root.join("generations"));
     let Ok(report) = run_reconcile(
         &policy,
         &registry,
@@ -436,11 +449,11 @@ fn load_managed_context(
         now_secs,
         true,
     ) else {
-        return map;
+        return ctx;
     };
     for backing in report.backings {
         let key = fs::canonicalize(&backing.backing).unwrap_or(backing.backing);
-        map.insert(
+        ctx.backings.insert(
             key,
             ManagedBackingMeta {
                 orphaned: matches!(backing.class, LifecycleClass::Orphaned),
@@ -448,7 +461,7 @@ fn load_managed_context(
             },
         );
     }
-    map
+    ctx
 }
 
 fn is_orphaned_from_observations(
@@ -574,20 +587,23 @@ fn walk_timestamps(
     }
 }
 
-fn generation_dir(config: &Config) -> PathBuf {
-    config.runtime_dir.join(GENERATION_DIR)
+fn generation_dir_for(config: &Config, managed: &ManagedContext) -> PathBuf {
+    managed
+        .generation_dir
+        .clone()
+        .unwrap_or_else(|| config.runtime_dir.join(GENERATION_DIR))
 }
 
-fn generation_record_path(config: &Config, adoption_id: i64) -> PathBuf {
-    generation_dir(config).join(format!("adoption-{adoption_id}.json"))
+fn generation_record_path(gen_dir: &Path, adoption_id: i64) -> PathBuf {
+    gen_dir.join(format!("adoption-{adoption_id}.json"))
 }
 
 fn read_generation_record(
-    config: &Config,
+    gen_dir: &Path,
     adoption: &ExternalTargetAdoption,
     backing_ino: u64,
 ) -> Option<GenerationRecord> {
-    let path = generation_record_path(config, adoption.id);
+    let path = generation_record_path(gen_dir, adoption.id);
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -612,32 +628,31 @@ fn read_generation_record(
         .then_some(record)
 }
 
-fn write_generation_record(config: &Config, record: &GenerationRecord) -> anyhow::Result<()> {
-    let dir = generation_dir(config);
-    if !dir.exists() {
+fn write_generation_record(gen_dir: &Path, record: &GenerationRecord) -> anyhow::Result<()> {
+    if !gen_dir.exists() {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
-        builder.create(&dir)?;
+        builder.create(gen_dir)?;
     }
     let bytes = serde_json::to_vec(record)?;
-    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(gen_dir)?;
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))?;
     temp.write_all(&bytes)?;
     temp.as_file().sync_all()?;
-    temp.persist(generation_record_path(config, record.adoption_id))?;
+    temp.persist(generation_record_path(gen_dir, record.adoption_id))?;
     Ok(())
 }
 
 fn resolve_generation(
-    config: &Config,
+    gen_dir: &Path,
     adoption: &ExternalTargetAdoption,
     backing_ino: u64,
     inspection: &BackingInspection,
     now_secs: u64,
     observe: bool,
 ) -> anyhow::Result<Option<ResolvedGeneration>> {
-    let existing = read_generation_record(config, adoption, backing_ino);
+    let existing = read_generation_record(gen_dir, adoption, backing_ino);
     if !inspection.has_outputs {
         if observe
             && let Some(mut record) = existing
@@ -645,7 +660,7 @@ fn resolve_generation(
         {
             record.generation_started_at = None;
             record.generation_id = record.generation_id.saturating_add(1);
-            write_generation_record(config, &record)?;
+            write_generation_record(gen_dir, &record)?;
         }
         return Ok(None);
     }
@@ -684,7 +699,7 @@ fn resolve_generation(
             generation_started_at: Some(generation_started_at),
             generation_id,
         };
-        write_generation_record(config, &record)?;
+        write_generation_record(gen_dir, &record)?;
     }
 
     let generation_age_secs = now_secs.saturating_sub(generation_started_at);
@@ -735,10 +750,19 @@ fn format_lease_blockers(holders: &[crate::target_use::Holder]) -> String {
     format!("active lease held by {summary}")
 }
 
-fn format_age_block(age_secs: u64, min_age: Duration) -> String {
+fn age_remaining_secs(age_secs: u64, min_age: Duration) -> Option<u64> {
+    if Duration::from_secs(age_secs) >= min_age {
+        return None;
+    }
     let min_secs = min_age.as_secs() + u64::from(min_age.subsec_nanos() > 0);
-    let remaining = min_secs.saturating_sub(age_secs).max(1);
-    format!("generation too young ({age_secs}s old; eligible in {remaining}s)")
+    Some(min_secs.saturating_sub(age_secs).max(1))
+}
+
+fn is_consumer_busy_error(error: &anyhow::Error) -> bool {
+    let msg = error.to_string();
+    msg.starts_with("consumer ")
+        || msg.starts_with("open consumer fd ")
+        || msg.starts_with("mapped consumer ")
 }
 
 fn recover_quarantine_locked(
@@ -849,7 +873,8 @@ pub(super) fn pressure_observe_at(
         return Ok(0);
     }
     let observations = load_observations_readonly(config);
-    let managed = load_managed_context(&mount_canon, mount_dev, now_secs);
+    let managed = load_managed_context(&mount_canon, mount_dev, now_secs, true);
+    let gen_dir = generation_dir_for(config, &managed);
 
     let mut seen_inodes = HashSet::new();
     let mut observed = 0usize;
@@ -873,7 +898,10 @@ pub(super) fn pressure_observe_at(
             continue;
         };
         if inspection.has_quarantine && !inspection.has_legacy_aside {
-            let lease_scope = managed.get(&backing.path).map(|m| m.lease_scope.as_path());
+            let lease_scope = managed
+                .backings
+                .get(&backing.path)
+                .map(|m| m.lease_scope.as_path());
             if recover_quarantine(config, &backing, adoption.id, lease_scope).is_ok()
                 && let Ok(refreshed) = inspect_backing(&backing, now_secs)
             {
@@ -881,7 +909,7 @@ pub(super) fn pressure_observe_at(
             }
         }
         if resolve_generation(
-            config,
+            &gen_dir,
             &adoption,
             backing_meta.ino(),
             &inspection,
@@ -930,7 +958,8 @@ pub(super) fn pressure_candidates_at(
         return Ok(Vec::new());
     }
     let observations = load_observations_readonly(config);
-    let managed = load_managed_context(&mount_canon, mount_dev, now_secs);
+    let managed = load_managed_context(&mount_canon, mount_dev, now_secs, observe);
+    let gen_dir = generation_dir_for(config, &managed);
     let global_lease = crate::target_use::blockers_readonly(&config.cache_dir);
     let mountinfo = read_bounded(Path::new("/proc/self/mountinfo"))?;
 
@@ -939,10 +968,65 @@ pub(super) fn pressure_candidates_at(
 
     for adoption in adoptions {
         let Some(backing) = resolve_adoption_backing(config, &adoption, &observations) else {
+            if adoption.backing_path != mount_canon
+                && adoption.backing_path.starts_with(&mount_canon)
+            {
+                match fs::symlink_metadata(&adoption.backing_path) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => {
+                        let token = candidate_token(
+                            &adoption,
+                            adoption.identity.device,
+                            adoption.identity.inode,
+                            mount_dev,
+                            0,
+                            now_secs,
+                        );
+                        candidates.push(PressureCandidate {
+                            token,
+                            path: adoption.backing_path,
+                            estimated_bytes: 0,
+                            generation_age_secs: 0,
+                            last_use_secs: 0,
+                            orphaned: false,
+                            blocked: Some(
+                                "incomplete: adopted backing identity verification failed or inaccessible"
+                                    .to_owned(),
+                            ),
+                            inventory_incomplete: true,
+                            eligible_in_secs: None,
+                        });
+                    }
+                }
+            }
             continue;
         };
-        let Ok(backing_meta) = backing.file.metadata() else {
-            continue;
+        let backing_meta = match backing.file.metadata() {
+            Ok(meta) => meta,
+            Err(error) => {
+                if backing.path != mount_canon && backing.path.starts_with(&mount_canon) {
+                    let token = candidate_token(
+                        &adoption,
+                        adoption.identity.device,
+                        adoption.identity.inode,
+                        mount_dev,
+                        0,
+                        now_secs,
+                    );
+                    candidates.push(PressureCandidate {
+                        token,
+                        path: backing.path,
+                        estimated_bytes: 0,
+                        generation_age_secs: 0,
+                        last_use_secs: 0,
+                        orphaned: false,
+                        blocked: Some(format!("incomplete: backing metadata unreadable: {error}")),
+                        inventory_incomplete: true,
+                        eligible_in_secs: None,
+                    });
+                }
+                continue;
+            }
         };
         if backing_meta.dev() != mount_dev
             || backing.path == mount_canon
@@ -954,7 +1038,7 @@ pub(super) fn pressure_candidates_at(
             continue;
         }
 
-        let managed_meta = managed.get(&backing.path);
+        let managed_meta = managed.backings.get(&backing.path);
         let orphaned = managed_meta.map_or_else(
             || is_orphaned_from_observations(&backing, &adoption, &observations),
             |m| m.orphaned,
@@ -979,6 +1063,8 @@ pub(super) fn pressure_candidates_at(
                     last_use_secs: 0,
                     orphaned,
                     blocked: Some(format!("incomplete: unreadable backing: {error}")),
+                    inventory_incomplete: true,
+                    eligible_in_secs: None,
                 });
                 continue;
             }
@@ -1004,7 +1090,7 @@ pub(super) fn pressure_candidates_at(
         }
 
         let resolved = resolve_generation(
-            config,
+            &gen_dir,
             &adoption,
             backing_meta.ino(),
             &inspection,
@@ -1038,35 +1124,60 @@ pub(super) fn pressure_candidates_at(
                     last_use_secs: 0,
                     orphaned,
                     blocked: Some(reason),
+                    inventory_incomplete: true,
+                    eligible_in_secs: None,
                 });
             }
             continue;
         };
 
-        let blocked = if let Err(error) = mounts_clear(&backing.path, &mountinfo) {
-            Some(error.to_string())
-        } else if inspection.has_legacy_aside {
-            Some("reap aside retained: recovery provenance and exclusion are unverified".to_owned())
-        } else if let Some(err) = recovery_error {
-            Some(err)
-        } else if inspection.has_quarantine {
-            Some("interrupted quarantine pending recovery".to_owned())
-        } else if let Some(holders) = &global_lease {
-            Some(format_lease_blockers(holders))
-        } else if let Some(holders) =
-            managed_meta.and_then(|m| crate::target_use::blockers_readonly(&m.lease_scope))
-        {
-            Some(format_lease_blockers(&holders))
-        } else if cargo_locks_held_readonly(&backing.path, 3) {
-            Some("Cargo locks are held".to_owned())
-        } else if let Err(error) = consumers_clear(&backing.path, &[backing.file.as_raw_fd()]) {
-            Some(error.to_string())
-        } else if Duration::from_secs(generation.generation_age_secs) < min_age {
-            Some(format_age_block(generation.generation_age_secs, min_age))
-        } else {
-            None
-        };
+        let remaining_age = age_remaining_secs(generation.generation_age_secs, min_age);
+        let (blocked, inventory_incomplete) =
+            if let Err(error) = mounts_clear(&backing.path, &mountinfo) {
+                (Some(error.to_string()), true)
+            } else if inspection.has_legacy_aside {
+                (
+                    Some(
+                        "reap aside retained: recovery provenance and exclusion are unverified"
+                            .to_owned(),
+                    ),
+                    true,
+                )
+            } else if let Some(err) = recovery_error {
+                (Some(err), true)
+            } else if inspection.has_quarantine {
+                (
+                    Some("interrupted quarantine pending recovery".to_owned()),
+                    true,
+                )
+            } else if let Some(holders) = &global_lease {
+                (Some(format_lease_blockers(holders)), false)
+            } else if let Some(holders) =
+                managed_meta.and_then(|m| crate::target_use::blockers_readonly(&m.lease_scope))
+            {
+                (Some(format_lease_blockers(&holders)), false)
+            } else if cargo_locks_held_readonly(&backing.path, 3) {
+                (Some("Cargo locks are held".to_owned()), false)
+            } else if let Err(error) = consumers_clear(&backing.path, &[backing.file.as_raw_fd()]) {
+                let incomplete = !is_consumer_busy_error(&error);
+                (Some(error.to_string()), incomplete)
+            } else if let Some(remaining) = remaining_age {
+                (
+                    Some(format!(
+                        "generation too young ({}s old; eligible in {remaining}s)",
+                        generation.generation_age_secs
+                    )),
+                    false,
+                )
+            } else {
+                (None, false)
+            };
 
+        let eligible_in_secs = if inventory_incomplete {
+            None
+        } else {
+            remaining_age
+        };
         let estimated_bytes = crate::cli::target_reclaimable_bytes(&backing.path);
         let token = candidate_token(
             &adoption,
@@ -1085,9 +1196,10 @@ pub(super) fn pressure_candidates_at(
             last_use_secs: generation.last_use_secs,
             orphaned,
             blocked,
+            inventory_incomplete,
+            eligible_in_secs,
         });
     }
-
     candidates.sort_by(|a, b| {
         (
             a.blocked.is_some(),
@@ -1146,7 +1258,8 @@ pub(super) fn pressure_apply_at(
         return Ok(false);
     }
     let observations = load_observations_readonly(config);
-    let managed = load_managed_context(&mount_canon, mount_dev, now_secs);
+    let managed = load_managed_context(&mount_canon, mount_dev, now_secs, true);
+    let gen_dir = generation_dir_for(config, &managed);
 
     for adoption in adoptions {
         let Some(backing) = resolve_adoption_backing(config, &adoption, &observations) else {
@@ -1165,7 +1278,7 @@ pub(super) fn pressure_apply_at(
             continue;
         };
         let Some(generation) = resolve_generation(
-            config,
+            &gen_dir,
             &adoption,
             backing_meta.ino(),
             &inspection,
@@ -1191,9 +1304,13 @@ pub(super) fn pressure_apply_at(
             return Ok(false);
         }
 
-        let lease_scope = managed.get(&backing.path).map(|m| m.lease_scope.as_path());
+        let lease_scope = managed
+            .backings
+            .get(&backing.path)
+            .map(|m| m.lease_scope.as_path());
         return apply_to_verified_backing(
             config,
+            &gen_dir,
             &backing,
             &adoption,
             backing_meta.ino(),
@@ -1206,8 +1323,10 @@ pub(super) fn pressure_apply_at(
     Ok(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_to_verified_backing(
     config: &Config,
+    gen_dir: &Path,
     backing: &Backing,
     adoption: &ExternalTargetAdoption,
     backing_ino: u64,
@@ -1343,7 +1462,7 @@ fn apply_to_verified_backing(
         generation_started_at: None,
         generation_id: generation_id.saturating_add(1),
     };
-    write_generation_record(config, &next_record)?;
+    write_generation_record(gen_dir, &next_record)?;
     crate::unit_prune::forget_verified_watch(&config.cache_dir, &backing.path);
 
     tracing::info!(

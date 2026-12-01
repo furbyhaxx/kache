@@ -9,10 +9,76 @@
 //! fingerprints or access times, Cargo use between passes can be missed.
 
 use crate::{config::Config, maintenance::Trigger};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[cfg(target_os = "linux")]
+mod pressure;
+#[cfg(all(test, target_os = "linux"))]
+mod pressure_tests;
+
+/// Candidate target backing evaluated for local pressure reclamation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct PressureCandidate {
+    pub(crate) token: String,
+    pub(crate) path: PathBuf,
+    pub(crate) estimated_bytes: u64,
+    pub(crate) generation_age_secs: u64,
+    pub(crate) last_use_secs: u64,
+    pub(crate) orphaned: bool,
+    pub(crate) blocked: Option<String>,
+}
 
 pub(crate) fn is_quarantine_name(name: &std::ffi::OsStr) -> bool {
     let name = name.as_encoded_bytes();
     name.starts_with(b".kache-reap-") || name.starts_with(b".kache-reaping-")
+}
+
+/// Inspect local adopted/managed targets under `mount` for pressure reclamation.
+///
+/// When `observe` is `false`, performs no mutations (including generation records,
+/// recovery, or lock-file creation).
+#[allow(dead_code)]
+pub(crate) fn pressure_candidates(
+    config: &Config,
+    mount: &Path,
+    min_age: Duration,
+    observe: bool,
+) -> anyhow::Result<Vec<PressureCandidate>> {
+    #[cfg(target_os = "linux")]
+    {
+        pressure::pressure_candidates(config, mount, min_age, observe)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (config, mount, min_age, observe);
+        Ok(Vec::new())
+    }
+}
+
+/// Apply safe quarantine reclamation to the verified target bound by `token`.
+///
+/// Returns `Ok(true)` when the target was cleared, `Ok(false)` when the token is
+/// unknown/stale or the target is currently blocked or empty.
+#[allow(dead_code)]
+pub(crate) fn pressure_apply(
+    config: &Config,
+    mount: &Path,
+    min_age: Duration,
+    token: &str,
+) -> anyhow::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        pressure::pressure_apply(config, mount, min_age, token)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (config, mount, min_age, token);
+        Ok(false)
+    }
 }
 
 pub(crate) fn run(config: &Config, trigger: Trigger<'_>) -> bool {
@@ -164,15 +230,15 @@ mod linux {
         }
     }
 
-    struct Backing {
-        file: File,
-        path: PathBuf,
-        pinned: PathBuf,
-        mount: u64,
+    pub(super) struct Backing {
+        pub(super) file: File,
+        pub(super) path: PathBuf,
+        pub(super) pinned: PathBuf,
+        pub(super) mount: u64,
     }
 
     impl Backing {
-        fn open(path: &Path) -> anyhow::Result<Self> {
+        pub(super) fn open(path: &Path) -> anyhow::Result<Self> {
             ensure!(
                 fs::symlink_metadata(path)?.is_dir(),
                 "backing is not a real directory"
@@ -218,7 +284,7 @@ mod linux {
         }
     }
 
-    fn read_bounded(path: &Path) -> anyhow::Result<Vec<u8>> {
+    pub(super) fn read_bounded(path: &Path) -> anyhow::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         File::open(path)?.take(16_777_217).read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= 16_777_216, "inspection budget exceeded");
@@ -249,7 +315,7 @@ mod linux {
         Ok(PathBuf::from(std::ffi::OsString::from_vec(result)))
     }
 
-    fn mounts_clear(path: &Path, text: &[u8]) -> anyhow::Result<()> {
+    pub(super) fn mounts_clear(path: &Path, text: &[u8]) -> anyhow::Result<()> {
         for line in text.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
             let fields: Vec<_> = line.split(|b| *b == b' ').collect();
             ensure!(fields.len() >= 10, "invalid mountinfo");
@@ -298,7 +364,7 @@ mod linux {
         Ok(roots)
     }
 
-    fn consumers_clear(root: &Path, ignored: &[RawFd]) -> anyhow::Result<()> {
+    pub(super) fn consumers_clear(root: &Path, ignored: &[RawFd]) -> anyhow::Result<()> {
         let roots = read_bounded(Path::new("/proc/self/mountinfo"))
             .and_then(|text| mount_aliases(root, &text))
             .unwrap_or_else(|_| vec![root.to_path_buf()]);
@@ -384,11 +450,11 @@ mod linux {
         Ok(())
     }
 
-    fn entries(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    pub(super) fn entries(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
         fs::read_dir(path)?.map(|entry| Ok(entry?.path())).collect()
     }
 
-    fn rename_entry(from: &File, to: &File, name: &OsStr) -> anyhow::Result<()> {
+    pub(super) fn rename_entry(from: &File, to: &File, name: &OsStr) -> anyhow::Result<()> {
         let name = CString::new(name.as_encoded_bytes())?;
         // SAFETY: both descriptors are live directories and the name is NUL-terminated.
         let result = unsafe {
@@ -407,14 +473,14 @@ mod linux {
         Ok(())
     }
 
-    struct Quarantine {
-        file: File,
-        name: OsString,
-        pinned: PathBuf,
+    pub(super) struct Quarantine {
+        pub(super) file: File,
+        pub(super) name: OsString,
+        pub(super) pinned: PathBuf,
     }
 
     impl Quarantine {
-        fn create(backing: &Backing, adoption_id: i64) -> anyhow::Result<Self> {
+        pub(super) fn create(backing: &Backing, adoption_id: i64) -> anyhow::Result<Self> {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
             let name = OsString::from(format!(".kache-reap-{:x}", now.as_nanos()));
             let c_name = CString::new(name.as_encoded_bytes())?;
@@ -450,7 +516,7 @@ mod linux {
             Ok(quarantine)
         }
 
-        fn open(backing: &Backing, name: OsString) -> anyhow::Result<Self> {
+        pub(super) fn open(backing: &Backing, name: OsString) -> anyhow::Result<Self> {
             let c_name = CString::new(name.as_encoded_bytes())?;
             // SAFETY: openat receives a live parent and a NUL-terminated child name.
             let fd = unsafe {
@@ -487,7 +553,11 @@ mod linux {
             Ok(marker)
         }
 
-        fn verify_marker(&self, backing: &Backing, adoption_id: i64) -> anyhow::Result<()> {
+        pub(super) fn verify_marker(
+            &self,
+            backing: &Backing,
+            adoption_id: i64,
+        ) -> anyhow::Result<()> {
             let expected = self.marker(backing, adoption_id)?;
             let mut marker = vec![0u8; expected.len()];
             // SAFETY: the descriptor is live and the writable buffer has the specified length.
@@ -508,7 +578,7 @@ mod linux {
             Ok(())
         }
 
-        fn validate(&self, backing: &Backing) -> anyhow::Result<()> {
+        pub(super) fn validate(&self, backing: &Backing) -> anyhow::Result<()> {
             ensure!(
                 fs::read_link(&self.pinned)? == backing.path.join(&self.name),
                 "pinned quarantine moved"
@@ -526,7 +596,7 @@ mod linux {
             Ok(())
         }
 
-        fn restore(&self, backing: &Backing, moved: &[OsString]) -> anyhow::Result<()> {
+        pub(super) fn restore(&self, backing: &Backing, moved: &[OsString]) -> anyhow::Result<()> {
             let mut failures = Vec::new();
             for name in moved {
                 if let Err(error) = self
@@ -698,7 +768,7 @@ mod linux {
         clear(config, store, backing, adoption_id, &guard, &ignored).map(Some)
     }
 
-    fn usage_projection(backing: &Backing) -> anyhow::Result<Option<File>> {
+    pub(super) fn usage_projection(backing: &Backing) -> anyhow::Result<Option<File>> {
         let path = backing.pinned.join(".usage");
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {}
@@ -713,7 +783,7 @@ mod linux {
         Ok(valid_usage_projection(backing, &file)?.then_some(file))
     }
 
-    fn valid_usage_projection(backing: &Backing, file: &File) -> anyhow::Result<bool> {
+    pub(super) fn valid_usage_projection(backing: &Backing, file: &File) -> anyhow::Result<bool> {
         let metadata = file.metadata()?;
         let path = fs::symlink_metadata(backing.pinned.join(".usage"))?;
         if !path.is_dir() || path.dev() != metadata.dev() || path.ino() != metadata.ino() {
@@ -808,6 +878,16 @@ mod linux {
         fs::remove_dir_all(backing.pinned.join(&quarantine.name))?;
         backing.file.sync_all()?;
         Ok(moved.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn while_admitting(path: &Path) {
+        tests::while_admitting(path);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_while_admitting(hook: Box<dyn FnOnce(&Path)>) {
+        tests::WHILE_ADMITTING.set(Some(hook));
     }
 
     #[cfg(test)]

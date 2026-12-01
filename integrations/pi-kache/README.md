@@ -48,6 +48,15 @@ Inspect the current checkout's backing and reclaim status:
 }
 ```
 
+
+## Harness hook support
+
+| Capability | omp | pi-bolt | PiG | Notes |
+|---|---|---|---|---|
+| `session_start` / `session_shutdown` | Verified | Verified | Verified | Reports resolved checkout/worktree root and host PID; skipped on `--no-session`. |
+| `kache_leased_exec` / `kache_target_status` / `/kache-status` | Verified | Verified | Verified | Explicit structured execution and read-only status/preview. |
+| `session_switch` | Best-effort | Best-effort | Best-effort | Registered defensively; not exercised by headless RPC smoke runs. |
+| Worktree-change / implicit shell lease hook | Missing | Missing | Missing | Use explicit `kache_leased_exec` rather than rewriting shell commands. |
 ## Enabling in a harness
 
 When you are ready to enable the adapter in your local harness configuration:

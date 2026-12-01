@@ -20,6 +20,15 @@ function makeTempDir(): string {
   return dir;
 }
 
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function writeFakeKache(dir: string, logPath: string, opts?: { legacy?: boolean }): string {
   const binPath = join(dir, "fake-kache");
   const statusFixture = join(FIXTURES_DIR, "targets-status.json");
@@ -200,23 +209,45 @@ describe("kache-cli boundary", () => {
     });
   });
 
-  test("runLeasedExec stops leased child on AbortSignal", async () => {
+  test("runLeasedExec terminates entire leased process group on AbortSignal without leaving orphan grandchild", async () => {
     const dir = makeTempDir();
     const logPath = join(dir, "invocations.jsonl");
+    const pidFile = join(dir, "grandchild.pid");
     const fakeBin = writeFakeKache(dir, logPath);
     const controller = new AbortController();
 
-    setTimeout(() => controller.abort(), 150);
-    const res = await runLeasedExec({
+    const pending = runLeasedExec({
       kacheBin: fakeBin,
       cwd: dir,
-      argv: ["sleep", "30"],
+      argv: [
+        "bun",
+        "-e",
+        `import { writeFileSync } from "node:fs";
+         const child = Bun.spawn(["sleep", "30"]);
+         writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+         await child.exited;`,
+      ],
       signal: controller.signal,
     });
 
+    // Wait until the grandchild sleep process has written its PID.
+    const deadline = Date.now() + 2_000;
+    while (!existsSync(pidFile) && Date.now() < deadline) {
+      await Bun.sleep(20);
+    }
+    expect(existsSync(pidFile)).toBe(true);
+    const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(Number.isInteger(grandchildPid) && grandchildPid > 1).toBe(true);
+
+    controller.abort();
+    const res = await pending;
     expect(res.ok).toBe(true);
     if (!res.ok) return;
     expect(res.value.aborted).toBe(true);
+
+    // Process-group termination must leave no orphaned grandchild running.
+    await Bun.sleep(50);
+    expect(isPidAlive(grandchildPid)).toBe(false);
   });
 
   test("matchCheckoutTarget prefers child worktree over parent checkout", () => {
@@ -237,7 +268,7 @@ describe("kache-cli boundary", () => {
     expect(rootMatch.backing?.activeLeases).toHaveLength(1);
   });
 
-  test("readTargetsStatus and readReclaimPreview parse fixture responses", async () => {
+  test("readTargetsStatus and readReclaimPreview parse real fixture shapes", async () => {
     const dir = makeTempDir();
     const logPath = join(dir, "invocations.jsonl");
     const fakeBin = writeFakeKache(dir, logPath);
@@ -255,7 +286,9 @@ describe("kache-cli boundary", () => {
     const preview = await readReclaimPreview({ kacheBin: fakeBin, cwd: dir });
     expect(preview.ok).toBe(true);
     if (preview.ok && preview.value.kind === "available") {
-      expect(preview.value.report.limitingVolume).toBe("@build");
+      expect(preview.value.report.before?.volume).toBe("/mnt/cache");
+      expect(preview.value.report.before?.limitingQuota).toBe("0/258 (@build)");
+      expect(preview.value.report.targets).toHaveLength(3);
     }
   });
 });

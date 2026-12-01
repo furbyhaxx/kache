@@ -43,8 +43,6 @@ export interface BackingStatusRecord {
   readonly activeLeases: readonly LeaseHolder[];
   readonly eligibleForReap: boolean;
   readonly nextEligibleUnix: number | null;
-  readonly generationAgeSeconds: number | null;
-  readonly lastUseUnix: number | null;
   readonly reason: string;
 }
 
@@ -57,23 +55,45 @@ export interface TargetsStatusReport {
   readonly backings: readonly BackingStatusRecord[];
 }
 
-export interface ReclaimSkippedEntry {
+export const RECLAIM_OUTCOMES = ["healthy", "preview", "goal-met", "partial", "pending"] as const;
+export type ReclaimOutcome = (typeof RECLAIM_OUTCOMES)[number];
+
+export interface ReclaimGoal {
+  readonly quotaFreeBytes: number;
+  readonly filesystemFreeBytes: number;
+}
+
+export interface ReclaimSample {
+  readonly volume: string;
+  readonly limitingQuota: string | null;
+  readonly limitBytes: number;
+  readonly quotaUsedBytes: number;
+  readonly filesystemFreeBytes: number;
+  readonly filesystemCapacityBytes: number;
+}
+
+export interface ReclaimTargetCandidate {
+  readonly token: string;
   readonly path: string;
-  readonly reason: string;
-  readonly nextEligibleUnix: number | null;
+  readonly estimatedBytes: number;
+  readonly generationAgeSecs: number;
+  readonly lastUseSecs: number;
+  readonly orphaned: boolean;
+  readonly blocked: string | null;
 }
 
 export interface ReclaimPreviewReport {
-  readonly outcome: string;
-  readonly limitingVolume: string | null;
-  readonly goalBytes: number | null;
-  readonly beforeHeadroomBytes: number | null;
-  readonly afterHeadroomBytes: number | null;
-  readonly estimatedReclaimableBytes: number | null;
+  readonly outcome: ReclaimOutcome;
+  readonly goal: ReclaimGoal | null;
+  readonly before: ReclaimSample | null;
+  readonly after: ReclaimSample | null;
+  readonly measuredHeadroomChange: number | null;
+  readonly remainingBytes: number | null;
+  readonly estimatedTargetBytes: number | null;
+  readonly reclaimedTargets: readonly string[];
+  readonly targets: readonly ReclaimTargetCandidate[];
   readonly cacheBytesEvicted: number | null;
-  readonly shortfallBytes: number | null;
-  readonly skipped: readonly ReclaimSkippedEntry[];
-  readonly raw: Readonly<Record<string, unknown>>;
+  readonly notes: readonly string[];
 }
 
 export interface LeasedExecInput {
@@ -92,12 +112,19 @@ export type ParseError =
   | { readonly kind: "invalid_json"; readonly message: string }
   | { readonly kind: "invalid_shape"; readonly field: string; readonly message: string };
 
+const RECLAIM_OUTCOME_SET: ReadonlySet<string> = new Set(RECLAIM_OUTCOMES);
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function asString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
+}
+
+function asNullableString(value: unknown): string | null | undefined {
+  if (value === null) return null;
+  return asString(value);
 }
 
 function asNumber(value: unknown): number | undefined {
@@ -178,8 +205,6 @@ function parseBacking(raw: unknown): Result<BackingStatusRecord, ParseError> {
   const unknownConsumers = asNumber(raw["unknown_consumers"]) ?? 0;
   const eligibleForReap = asBoolean(raw["eligible_for_reap"]) ?? false;
   const nextEligibleUnix = asNullableNumber(raw["next_eligible_unix"]);
-  const generationAgeSeconds = asNullableNumber(raw["generation_age_seconds"]);
-  const lastUseUnix = asNullableNumber(raw["last_use_unix"]);
   const reason = asString(raw["reason"]) ?? "";
 
   if (
@@ -187,9 +212,7 @@ function parseBacking(raw: unknown): Result<BackingStatusRecord, ParseError> {
     backing === undefined ||
     exists === undefined ||
     adoptionId === undefined ||
-    nextEligibleUnix === undefined ||
-    generationAgeSeconds === undefined ||
-    lastUseUnix === undefined
+    nextEligibleUnix === undefined
   ) {
     return err({
       kind: "invalid_shape",
@@ -220,8 +243,6 @@ function parseBacking(raw: unknown): Result<BackingStatusRecord, ParseError> {
     activeLeases,
     eligibleForReap,
     nextEligibleUnix,
-    generationAgeSeconds,
-    lastUseUnix,
     reason,
   });
 }
@@ -278,7 +299,103 @@ export function parseTargetsStatusJson(text: string): Result<TargetsStatusReport
   });
 }
 
-/** Parses `kache reclaim --dry-run --json` stdout into a validated `ReclaimPreviewReport`. */
+function parseReclaimGoal(raw: unknown): Result<ReclaimGoal, ParseError> {
+  if (!isRecord(raw)) {
+    return err({ kind: "invalid_shape", field: "goal", message: "expected object or null" });
+  }
+  const quotaFreeBytes = asNumber(raw["quota_free_bytes"]);
+  const filesystemFreeBytes = asNumber(raw["filesystem_free_bytes"]);
+  if (quotaFreeBytes === undefined || filesystemFreeBytes === undefined) {
+    return err({
+      kind: "invalid_shape",
+      field: "goal",
+      message: "expected numeric quota_free_bytes and filesystem_free_bytes",
+    });
+  }
+  return ok({ quotaFreeBytes, filesystemFreeBytes });
+}
+
+function parseReclaimSample(raw: unknown, field: string): Result<ReclaimSample, ParseError> {
+  if (!isRecord(raw)) {
+    return err({ kind: "invalid_shape", field, message: "expected object or null" });
+  }
+  const volume = asString(raw["volume"]);
+  const limitingQuota = asNullableString(raw["limiting_quota"]);
+  const limitBytes = asNumber(raw["limit_bytes"]);
+  const quotaUsedBytes = asNumber(raw["quota_used_bytes"]);
+  const filesystemFreeBytes = asNumber(raw["filesystem_free_bytes"]);
+  const filesystemCapacityBytes = asNumber(raw["filesystem_capacity_bytes"]);
+
+  if (
+    volume === undefined ||
+    limitingQuota === undefined ||
+    limitBytes === undefined ||
+    quotaUsedBytes === undefined ||
+    filesystemFreeBytes === undefined ||
+    filesystemCapacityBytes === undefined
+  ) {
+    return err({
+      kind: "invalid_shape",
+      field,
+      message:
+        "expected volume, limiting_quota, limit_bytes, quota_used_bytes, filesystem_free_bytes, filesystem_capacity_bytes",
+    });
+  }
+
+  return ok({
+    volume,
+    limitingQuota,
+    limitBytes,
+    quotaUsedBytes,
+    filesystemFreeBytes,
+    filesystemCapacityBytes,
+  });
+}
+
+function parseReclaimTarget(raw: unknown): Result<ReclaimTargetCandidate, ParseError> {
+  if (!isRecord(raw)) {
+    return err({ kind: "invalid_shape", field: "targets[]", message: "expected object" });
+  }
+  const token = asString(raw["token"]);
+  const path = asString(raw["path"]);
+  const estimatedBytes = asNumber(raw["estimated_bytes"]);
+  const generationAgeSecs = asNumber(raw["generation_age_secs"]);
+  const lastUseSecs = asNumber(raw["last_use_secs"]);
+  const orphaned = asBoolean(raw["orphaned"]);
+  const blocked = asNullableString(raw["blocked"]);
+
+  if (
+    token === undefined ||
+    path === undefined ||
+    estimatedBytes === undefined ||
+    generationAgeSecs === undefined ||
+    lastUseSecs === undefined ||
+    orphaned === undefined ||
+    blocked === undefined
+  ) {
+    return err({
+      kind: "invalid_shape",
+      field: "targets[]",
+      message:
+        "expected token, path, estimated_bytes, generation_age_secs, last_use_secs, orphaned, blocked",
+    });
+  }
+
+  return ok({
+    token,
+    path,
+    estimatedBytes,
+    generationAgeSecs,
+    lastUseSecs,
+    orphaned,
+    blocked,
+  });
+}
+
+/**
+ * Parses `kache reclaim --dry-run --json` stdout matching Rust `reclaim::Report`
+ * and its local-only preview fallback (`goal: null, before: null, after: null`).
+ */
 export function parseReclaimPreviewJson(text: string): Result<ReclaimPreviewReport, ParseError> {
   let decoded: unknown;
   try {
@@ -291,49 +408,116 @@ export function parseReclaimPreviewJson(text: string): Result<ReclaimPreviewRepo
   if (!isRecord(decoded)) {
     return err({ kind: "invalid_shape", field: "root", message: "expected JSON object" });
   }
-  const report = isRecord(decoded["report"]) ? decoded["report"] : decoded;
 
-  const outcome = asString(report["outcome"]) ?? "unknown";
-  const limitingVolume =
-    asString(report["limiting_volume"]) ??
-    asString(report["limiting_quota"]) ??
-    asString(report["volume"]) ??
-    null;
-  const goalBytes = asNumber(report["goal_bytes"]) ?? asNumber(report["goal"]) ?? null;
-  const beforeHeadroomBytes = asNumber(report["before_headroom_bytes"]) ?? null;
-  const afterHeadroomBytes = asNumber(report["after_headroom_bytes"]) ?? null;
-  const estimatedReclaimableBytes =
-    asNumber(report["estimated_reclaimable_bytes"]) ?? asNumber(report["estimated_bytes"]) ?? null;
-  const cacheBytesEvicted = asNumber(report["cache_bytes_evicted"]) ?? null;
-  const shortfallBytes =
-    asNumber(report["shortfall_bytes"]) ?? asNumber(report["residual_shortfall_bytes"]) ?? null;
+  const rawOutcome = asString(decoded["outcome"]);
+  if (rawOutcome === undefined || !RECLAIM_OUTCOME_SET.has(rawOutcome)) {
+    return err({
+      kind: "invalid_shape",
+      field: "outcome",
+      message: `expected one of ${RECLAIM_OUTCOMES.join(", ")}`,
+    });
+  }
+  const outcome = rawOutcome as ReclaimOutcome;
 
-  const skipped: ReclaimSkippedEntry[] = [];
-  const rawSkipped = report["skipped"] ?? report["skipped_paths"];
-  if (Array.isArray(rawSkipped)) {
-    for (const item of rawSkipped) {
-      if (!isRecord(item)) continue;
-      const path = asString(item["path"]) ?? asString(item["backing"]);
-      const reason = asString(item["reason"]);
-      if (path !== undefined && reason !== undefined) {
-        const nextEligibleUnix = asNumber(item["next_eligible_unix"]) ?? null;
-        skipped.push({ path, reason, nextEligibleUnix });
-      }
+  let goal: ReclaimGoal | null = null;
+  if (decoded["goal"] !== null && decoded["goal"] !== undefined) {
+    const parsedGoal = parseReclaimGoal(decoded["goal"]);
+    if (!parsedGoal.ok) return parsedGoal;
+    goal = parsedGoal.value;
+  }
+
+  let before: ReclaimSample | null = null;
+  if (decoded["before"] !== null && decoded["before"] !== undefined) {
+    const parsedBefore = parseReclaimSample(decoded["before"], "before");
+    if (!parsedBefore.ok) return parsedBefore;
+    before = parsedBefore.value;
+  }
+
+  let after: ReclaimSample | null = null;
+  if (decoded["after"] !== null && decoded["after"] !== undefined) {
+    const parsedAfter = parseReclaimSample(decoded["after"], "after");
+    if (!parsedAfter.ok) return parsedAfter;
+    after = parsedAfter.value;
+  }
+
+  const measuredHeadroomChange = asNullableNumber(decoded["measured_headroom_change"]);
+  const remainingBytes = asNullableNumber(decoded["remaining_bytes"]);
+  const estimatedTargetBytes = asNullableNumber(decoded["estimated_target_bytes"]);
+  const cacheBytesEvicted = asNullableNumber(decoded["cache_bytes_evicted"]);
+
+  if (
+    measuredHeadroomChange === undefined ||
+    remainingBytes === undefined ||
+    estimatedTargetBytes === undefined ||
+    cacheBytesEvicted === undefined
+  ) {
+    return err({
+      kind: "invalid_shape",
+      field: "root",
+      message: "expected numeric or null metric fields",
+    });
+  }
+
+  const rawTargets = decoded["targets"];
+  if (!Array.isArray(rawTargets)) {
+    return err({ kind: "invalid_shape", field: "targets", message: "expected array" });
+  }
+  const targets: ReclaimTargetCandidate[] = [];
+  for (const item of rawTargets) {
+    const parsed = parseReclaimTarget(item);
+    if (!parsed.ok) return parsed;
+    targets.push(parsed.value);
+  }
+
+  const rawReclaimed = decoded["reclaimed_targets"];
+  const reclaimedTargets: string[] = [];
+  if (rawReclaimed !== undefined) {
+    if (!Array.isArray(rawReclaimed)) {
+      return err({ kind: "invalid_shape", field: "reclaimed_targets", message: "expected array" });
     }
+    for (const item of rawReclaimed) {
+      if (typeof item !== "string") {
+        return err({
+          kind: "invalid_shape",
+          field: "reclaimed_targets[]",
+          message: "expected string path",
+        });
+      }
+      reclaimedTargets.push(item);
+    }
+  }
+
+  const rawNotes = decoded["notes"];
+  if (!Array.isArray(rawNotes)) {
+    return err({ kind: "invalid_shape", field: "notes", message: "expected array" });
+  }
+  const notes: string[] = [];
+  for (const item of rawNotes) {
+    if (typeof item !== "string") {
+      return err({ kind: "invalid_shape", field: "notes[]", message: "expected string" });
+    }
+    notes.push(item);
   }
 
   return ok({
     outcome,
-    limitingVolume,
-    goalBytes,
-    beforeHeadroomBytes,
-    afterHeadroomBytes,
-    estimatedReclaimableBytes,
+    goal,
+    before,
+    after,
+    measuredHeadroomChange,
+    remainingBytes,
+    estimatedTargetBytes,
+    reclaimedTargets,
+    targets,
     cacheBytesEvicted,
-    shortfallBytes,
-    skipped,
-    raw: report,
+    notes,
   });
+}
+
+/** Computes effective headroom matching Rust `reclaim::policy::Sample::headroom`. */
+export function sampleHeadroomBytes(sample: ReclaimSample): number {
+  const quotaFree = Math.max(0, sample.limitBytes - sample.quotaUsedBytes);
+  return Math.min(sample.filesystemFreeBytes, quotaFree);
 }
 
 /** Validates structured parameters for the `kache_leased_exec` tool. */

@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "command": "reclaim",
+  "success": true,
+  "report": {
+    "dry_run": true,
+    "outcome": "partial",
+    "limiting_volume": "@build",
+    "goal_bytes": 214748364800,
+    "before_headroom_bytes": 107374182400,
+    "after_headroom_bytes": 171798691840,
+    "estimated_reclaimable_bytes": 64424509440,
+    "cache_bytes_evicted": 0,
+    "shortfall_bytes": 42949672960,
+    "skipped": [
+      {
+        "path": "/mnt/cache/target/furbyhaxx/demo/dev",
+        "reason": "active lease held by pid 12345",
+        "next_eligible_unix": null
+      },
+      {
+        "path": "/mnt/cache/target/furbyhaxx/demo/feat/worker",
+        "reason": "young generation (age < 6h)",
+        "next_eligible_unix": 1796130000
+      }
+    ]
+  }
+}

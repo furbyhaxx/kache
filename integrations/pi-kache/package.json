@@ -1,0 +1,31 @@
+{
+  "name": "@furbyhaxx/kache-harness-adapter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Optional Kache session-attribution, leased-execution, and read-only status adapter for omp, Pi, and PiG.",
+  "engines": {
+    "bun": ">=1.4.0"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "bunx tsc --noEmit",
+    "lint": "bunx biome check .",
+    "lint:fix": "bunx biome check --write .",
+    "test": "bun test",
+    "check": "bun run lint && bun run typecheck && bun test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.9",
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

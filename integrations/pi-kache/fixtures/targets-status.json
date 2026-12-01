@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "command": "targets-status",
+  "success": true,
+  "report": {
+    "dry_run": true,
+    "observed_unix": 1796116250,
+    "pending_intents": 0,
+    "stale_usage_links_pruned": 0,
+    "consumers": [
+      {
+        "key": "72:100:72:200:72:200:1001",
+        "path": "/tmp/demo-repo",
+        "namespace": "furbyhaxx/demo/dev",
+        "ephemeral": false,
+        "state": {
+          "state": "live"
+        },
+        "orphaned_since_unix": null
+      },
+      {
+        "key": "72:100:72:201:72:201:1001",
+        "path": "/tmp/demo-repo/.worktrees/feat-worker",
+        "namespace": "furbyhaxx/demo/feat/worker",
+        "ephemeral": false,
+        "state": {
+          "state": "live"
+        },
+        "orphaned_since_unix": null
+      },
+      {
+        "key": "72:100:72:202:72:202:1001",
+        "path": "/tmp/demo-repo/.worktrees/old-branch",
+        "namespace": "furbyhaxx/demo/old/branch",
+        "ephemeral": false,
+        "state": {
+          "state": "removed"
+        },
+        "orphaned_since_unix": 1796000000
+      }
+    ],
+    "backings": [
+      {
+        "namespace": "furbyhaxx/demo/dev",
+        "backing": "/mnt/cache/target/furbyhaxx/demo/dev",
+        "exists": true,
+        "adoption_id": 42,
+        "class": "ordinary",
+        "live_consumers": 1,
+        "removed_consumers": 0,
+        "unknown_consumers": 0,
+        "active_leases": [
+          {
+            "pid": 12345,
+            "what": "cargo-test",
+            "since": 1796116200
+          }
+        ],
+        "eligible_for_reap": false,
+        "next_eligible_unix": 1796137850,
+        "reason": "retained: active lease held"
+      },
+      {
+        "namespace": "furbyhaxx/demo/feat/worker",
+        "backing": "/mnt/cache/target/furbyhaxx/demo/feat/worker",
+        "exists": true,
+        "adoption_id": 43,
+        "class": "ordinary",
+        "live_consumers": 1,
+        "removed_consumers": 0,
+        "unknown_consumers": 0,
+        "active_leases": [],
+        "eligible_for_reap": false,
+        "next_eligible_unix": 1796130000,
+        "reason": "retained: young generation (age < 6h)"
+      },
+      {
+        "namespace": "furbyhaxx/demo/old/branch",
+        "backing": "/mnt/cache/target/furbyhaxx/demo/old/branch",
+        "exists": true,
+        "adoption_id": 44,
+        "class": "orphaned",
+        "live_consumers": 0,
+        "removed_consumers": 1,
+        "unknown_consumers": 0,
+        "active_leases": [],
+        "eligible_for_reap": true,
+        "next_eligible_unix": 1796021600,
+        "reason": "eligible: generation >= 6h and unused"
+      }
+    ]
+  }
+}

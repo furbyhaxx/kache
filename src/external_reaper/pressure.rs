@@ -381,10 +381,8 @@ fn resolve_adoption_backing(
 }
 
 fn load_observations_readonly(config: &Config) -> Vec<ExternalTargetObservation> {
-    Store::open_read_only(config)
-        .ok()
-        .and_then(|store| store.external_target_observations().ok())
-        .unwrap_or_default()
+    let store_config: kache_store::config::Config = config.into();
+    Store::read_external_target_observations(&store_config).unwrap_or_default()
 }
 
 struct ManagedContext {
@@ -1142,7 +1140,11 @@ pub(super) fn pressure_candidates_at(
             continue;
         };
 
-        let remaining_age = age_remaining_secs(generation.generation_age_secs, min_age);
+        let remaining_age = if orphaned {
+            None
+        } else {
+            age_remaining_secs(generation.generation_age_secs, min_age)
+        };
         let (blocked, inventory_incomplete) =
             if let Err(error) = mounts_clear(&backing.path, &mountinfo) {
                 (Some(error.to_string()), true)
@@ -1311,14 +1313,16 @@ pub(super) fn pressure_apply_at(
             continue;
         }
 
-        if Duration::from_secs(generation.generation_age_secs) < min_age {
+        let managed_meta = managed.backings.get(&backing.path);
+        let orphaned = managed_meta.map_or_else(
+            || is_orphaned_from_observations(&backing, &adoption, &observations),
+            |m| m.orphaned,
+        );
+        if !orphaned && Duration::from_secs(generation.generation_age_secs) < min_age {
             return Ok(false);
         }
 
-        let lease_scope = managed
-            .backings
-            .get(&backing.path)
-            .map(|m| m.lease_scope.as_path());
+        let lease_scope = managed_meta.map(|m| m.lease_scope.as_path());
         return apply_to_verified_backing(
             config,
             &gen_dir,

@@ -158,7 +158,7 @@ impl EvictionPolicy for ColdSizePressurePolicy {
         let min_idle_hours = self.min_age.as_secs_f64() / 3600.0;
         let mut ranked: Vec<&EntryFeatures> = candidates
             .iter()
-            .filter(|e| e.idle_hours > min_idle_hours)
+            .filter(|e| self.min_age.is_zero() || e.idle_hours > min_idle_hours)
             .collect();
         ranked.sort_by(|a, b| {
             size_pressure_score(a)

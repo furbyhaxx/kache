@@ -559,3 +559,92 @@ fn replaced_backing_identity_marks_inventory_incomplete() {
             .exists()
     );
 }
+
+#[test]
+fn young_orphan_bypasses_age_and_zero_min_age_still_protects_active_targets() {
+    let f = PressureFixture::new();
+    let (orphan_target, orphan_workspace) = f.add_backing("backing-orphan", b"orphan payload");
+    let (active_target, _active_workspace) = f.add_backing("backing-active", b"active payload");
+
+    // Remove the orphan workspace so its backing has no live checkout.
+    fs::remove_dir_all(&orphan_workspace).unwrap();
+
+    // Hold Cargo's lock on `active_target` to simulate a running build.
+    let cargo_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(active_target.join("debug/.cargo-lock"))
+        .unwrap();
+    cargo_lock.try_lock().unwrap();
+
+    let now = f.generation_origin() + Duration::from_secs(60);
+
+    // Under the normal 6h age gate:
+    // - young orphan is immediately eligible;
+    // - young idle live target is age-blocked;
+    // - active target is blocked by its Cargo lock.
+    let aged = pressure_candidates_at(&f.config, &f.mount, SIX_HOURS, false, now).unwrap();
+    let orphan = aged.iter().find(|c| c.path == orphan_target).unwrap();
+    let live_idle = aged.iter().find(|c| c.path == f.target).unwrap();
+    let active = aged.iter().find(|c| c.path == active_target).unwrap();
+    assert!(orphan.orphaned);
+    assert_eq!(orphan.blocked, None);
+    assert_eq!(orphan.eligible_in_secs, None);
+    assert!(
+        live_idle
+            .blocked
+            .as_deref()
+            .is_some_and(|b| b.contains("too young"))
+    );
+    assert!(
+        active
+            .blocked
+            .as_deref()
+            .is_some_and(|b| b.contains("Cargo locks"))
+    );
+
+    // Orphan clears even with the 6h min_age.
+    assert!(pressure_apply_at(&f.config, &f.mount, SIX_HOURS, &orphan.token, now).unwrap());
+    assert!(entries(&orphan_target).unwrap().is_empty());
+
+    // Under deficit fallback (Duration::ZERO):
+    // - young idle live target becomes eligible and clears;
+    // - actively locked target stays blocked and untouched.
+    let relaxed = pressure_candidates_at(&f.config, &f.mount, Duration::ZERO, false, now).unwrap();
+    let live_idle_relaxed = relaxed.iter().find(|c| c.path == f.target).unwrap();
+    let active_relaxed = relaxed.iter().find(|c| c.path == active_target).unwrap();
+    assert_eq!(live_idle_relaxed.blocked, None);
+    assert!(
+        active_relaxed
+            .blocked
+            .as_deref()
+            .is_some_and(|b| b.contains("Cargo locks"))
+    );
+    assert!(
+        pressure_apply_at(
+            &f.config,
+            &f.mount,
+            Duration::ZERO,
+            &live_idle_relaxed.token,
+            now
+        )
+        .unwrap()
+    );
+    assert!(entries(&f.target).unwrap().is_empty());
+    assert!(
+        !pressure_apply_at(
+            &f.config,
+            &f.mount,
+            Duration::ZERO,
+            &active_relaxed.token,
+            now
+        )
+        .unwrap()
+    );
+    assert!(
+        active_target
+            .join("debug/deps/libdemo-0123456789abcdef.rlib")
+            .exists()
+    );
+    drop(cargo_lock);
+}

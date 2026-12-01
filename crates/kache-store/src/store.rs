@@ -6741,8 +6741,18 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// process-wide coordination is retained. This covers cooperating processes
     /// in a static namespace, not arbitrary same-UID path or mount changes.
     pub fn external_target_observations(&self) -> Result<Vec<ExternalTargetObservation>> {
-        let Some(db) =
-            open_external_target_inventory(&self.external_inventory_directory(false)?, false)?
+        Self::read_external_target_observations(&self.config)
+    }
+
+    /// Read recorded external target observations directly from the per-user
+    /// inventory without opening the shared compiler-cache index.
+    pub fn read_external_target_observations(
+        config: &Config,
+    ) -> Result<Vec<ExternalTargetObservation>> {
+        let Some(db) = open_external_target_inventory(
+            &Self::external_inventory_directory_for(config, false)?,
+            false,
+        )?
         else {
             return Ok(Vec::new());
         };
@@ -7846,7 +7856,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let held = self.held_by_live_files(&candidates)?;
         let mut preview = PressurePreview::default();
         for entry in &candidates {
-            if entry.idle_hours <= min_idle_hours {
+            if !min_age.is_zero() && entry.idle_hours <= min_idle_hours {
                 preview.skipped_young += 1;
                 if entry.idle_hours > 0.0 {
                     let rem = ((min_idle_hours - entry.idle_hours) * 3600.0)

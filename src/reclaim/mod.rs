@@ -15,8 +15,8 @@ use std::{
     time::Duration,
 };
 
-const CACHE_BATCH: usize = 32;
-const MAX_CACHE_BATCHES: usize = 16;
+const CACHE_BATCH: usize = 128;
+const MAX_CACHE_BATCHES: usize = 64;
 const MAX_TARGETS_PER_PASS: usize = 32;
 const PASS_BUDGET: Duration = Duration::from_secs(180);
 const LATCH_FILE: &str = "reclaim-pressure.json";
@@ -194,12 +194,22 @@ impl Report {
         storage: &ManagedStorage,
         own_only: bool,
         observe: bool,
-    ) -> Vec<(u32, usize)> {
+        ignore_age: bool,
+    ) -> (Vec<(u32, usize)>, bool) {
+        self.targets.clear();
+        self.estimated_target_bytes = 0;
         let own = crate::platform::current_uid();
+        let min_age = if ignore_age {
+            Duration::ZERO
+        } else {
+            policy.target_age()
+        };
         let mut users = vec![(own, None)];
+        let mut unverified = false;
         if !own_only {
             for user in &policy.participating_users {
                 let Some(uid) = maintenance_owner_uid(user) else {
+                    unverified = true;
                     self.notes
                         .push(format!("unknown participating user: {user}"));
                     continue;
@@ -212,17 +222,12 @@ impl Report {
         let mut eligible = Vec::new();
         for (uid, user) in users {
             let result = if uid == own {
-                external_reaper::pressure_candidates(
-                    config,
-                    &storage.mount,
-                    policy.target_age(),
-                    observe,
-                )
+                external_reaper::pressure_candidates(config, &storage.mount, min_age, observe)
             } else {
-                match ipc::owner_candidates(uid, observe) {
+                match ipc::owner_candidates(uid, observe, ignore_age) {
                     Err(err) if observe && ipc::unreachable(&err) => {
                         ipc::activate_owner(user.unwrap_or_default());
-                        ipc::owner_candidates(uid, observe)
+                        ipc::owner_candidates(uid, observe, ignore_age)
                     }
                     result => result,
                 }
@@ -231,6 +236,7 @@ impl Report {
                 Ok(candidates) => {
                     for target in candidates {
                         if target.inventory_incomplete {
+                            unverified = true;
                             self.notes.push(format!(
                                 "unverified target {}: {}",
                                 target.path.display(),
@@ -245,9 +251,12 @@ impl Report {
                         self.targets.push(target);
                     }
                 }
-                Err(err) => self.notes.push(format!(
-                    "target inventory of uid {uid} unavailable: {err:#}"
-                )),
+                Err(err) => {
+                    unverified = true;
+                    self.notes.push(format!(
+                        "target inventory of uid {uid} unavailable: {err:#}"
+                    ));
+                }
             }
         }
         eligible.sort_unstable_by_key(|(_, index)| {
@@ -260,7 +269,7 @@ impl Report {
                 Reverse(entry.generation_age_secs),
             )
         });
-        eligible
+        (eligible, unverified)
     }
 }
 
@@ -276,13 +285,37 @@ fn preview(config: &Config, policy: &Policy, goal: Option<u64>, own_only: bool) 
     };
     let resolved = before.goal(policy, latched, goal)?;
     let mut report = Report::new(before, resolved);
-    report.collect(policy, config, &storage, own_only, false);
+    report.collect(policy, config, &storage, own_only, false, false);
     if own_only {
         report
             .notes
             .push("preview includes only this user's inventory".into());
     }
-    preview_tiers(config, policy, &storage, own_only, &mut report);
+    preview_tiers(config, policy, &storage, own_only, false, &mut report);
+    let aged_estimate = report.estimated_target_bytes.saturating_add(
+        report
+            .other_tiers
+            .iter()
+            .map(|tier| tier.summary.eligible_bytes)
+            .fold(0u64, u64::saturating_add),
+    );
+    if report.remaining_bytes > 0 && aged_estimate < report.remaining_bytes {
+        report.notes.clear();
+        if own_only {
+            report
+                .notes
+                .push("preview includes only this user's inventory".into());
+        }
+        report.collect(policy, config, &storage, own_only, false, true);
+        if report.estimated_target_bytes < report.remaining_bytes {
+            report.other_tiers.clear();
+            preview_tiers(config, policy, &storage, own_only, true, &mut report);
+        }
+        report.notes.push(
+            "age floor relaxed in preview: aged and orphaned candidates cannot cover the remaining deficit"
+                .into(),
+        );
+    }
     if report.remaining_bytes > 0 {
         report.outcome = Outcome::Preview;
     }
@@ -331,32 +364,39 @@ fn apply(config: &Config, policy: &Policy, requested: Option<u64>) -> Result<Rep
     Ok(report)
 }
 
-fn run_tiers(
+fn purge_staging_and_scratch(
     config: &Config,
     policy: &Policy,
     storage: &ManagedStorage,
+    started: std::time::Instant,
+    ignore_age: bool,
     report: &mut Report,
-) -> Result<bool> {
-    let started = std::time::Instant::now();
-    directory_on_volume(storage, &config.cache_dir)?;
-    let staging = crate::reclaim_cache::purge_staging(config, policy.other_age(), CACHE_BATCH)?;
+) -> Result<(bool, bool, bool)> {
+    let min_age = if ignore_age {
+        Duration::ZERO
+    } else {
+        policy.other_age()
+    };
+    let staging = crate::reclaim_cache::purge_staging(config, min_age, CACHE_BATCH)?;
+    let mut unverified = false;
     if staging.skipped_errors > 0 {
+        unverified = true;
         report.notes.push(format!(
             "{} staging entries could not be verified",
             staging.skipped_errors
         ));
     }
     let mut changed = staging.removed_entries > 0;
-    let mut scratch_pending = !staging.exhausted;
+    let mut pending = !staging.exhausted;
     if changed {
         report.measure(storage)?;
         if report.remaining_bytes == 0 {
-            return Ok(false);
+            return Ok((true, false, unverified));
         }
     }
     for (index, registration) in policy.scratch.iter().enumerate() {
         if started.elapsed() >= PASS_BUDGET {
-            return Ok(true);
+            return Ok((changed, true, unverified));
         }
         match registered_batch(
             config,
@@ -365,95 +405,104 @@ fn run_tiers(
             RegistrationKind::Scratch,
             index,
             report.remaining_bytes,
+            ignore_age,
         ) {
             Ok(batch) => {
                 if batch.skipped_errors > 0 {
+                    unverified = true;
                     report.notes.push(format!(
                         "{} scratch entries at {} could not be verified",
                         batch.skipped_errors,
                         registration.path.display()
                     ));
                 }
-                scratch_pending |= !batch.exhausted;
+                pending |= !batch.exhausted;
                 if batch.removed_entries > 0 {
                     changed = true;
                     report.measure(storage)?;
                     if report.remaining_bytes == 0 {
-                        return Ok(false);
+                        return Ok((true, false, unverified));
                     }
                 }
             }
-            Err(err) => report.notes.push(format!(
-                "scratch {} unavailable: {err:#}",
-                registration.path.display()
-            )),
+            Err(err) => {
+                unverified = true;
+                report.notes.push(format!(
+                    "scratch {} unavailable: {err:#}",
+                    registration.path.display()
+                ));
+            }
         }
     }
-    if scratch_pending {
-        return Ok(true);
-    }
-    if changed && settle(storage, report)? {
-        return Ok(true);
-    }
-    if report.remaining_bytes == 0 {
-        return Ok(false);
-    }
-    changed = false;
-    let entries = report.collect(policy, config, storage, false, true);
-    let limited = entries.len() > MAX_TARGETS_PER_PASS;
-    for (uid, index) in entries.into_iter().take(MAX_TARGETS_PER_PASS) {
+    Ok((changed, pending, unverified))
+}
+
+fn clear_targets_pass(
+    config: &Config,
+    policy: &Policy,
+    storage: &ManagedStorage,
+    started: std::time::Instant,
+    ignore_age: bool,
+    budget: usize,
+    report: &mut Report,
+) -> Result<(usize, bool, bool)> {
+    let (entries, mut unverified) =
+        report.collect(policy, config, storage, false, true, ignore_age);
+    let limited = entries.len() > budget;
+    let min_age = if ignore_age {
+        Duration::ZERO
+    } else {
+        policy.target_age()
+    };
+    let mut cleared = 0usize;
+    for (uid, index) in entries.into_iter().take(budget) {
         if started.elapsed() >= PASS_BUDGET {
-            return Ok(true);
+            return Ok((cleared, true, unverified));
         }
         let target = &report.targets[index];
         let result = if uid == crate::platform::current_uid() {
-            external_reaper::pressure_apply(
-                config,
-                &storage.mount,
-                policy.target_age(),
-                &target.token,
-            )
+            external_reaper::pressure_apply(config, &storage.mount, min_age, &target.token)
         } else {
-            ipc::owner_apply(uid, &target.token)
+            ipc::owner_apply(uid, &target.token, ignore_age)
         };
         match result {
             Ok(true) => {
-                changed = true;
+                cleared += 1;
                 report.reclaimed_targets.push(target.path.clone());
                 report.measure(storage)?;
                 if report.remaining_bytes == 0 {
-                    return Ok(false);
+                    return Ok((cleared, false, unverified));
                 }
             }
             Ok(false) => report.notes.push(format!(
                 "target changed or went busy: {}",
                 target.path.display()
             )),
-            Err(err) => report.notes.push(format!(
-                "could not clear {}: {err:#}",
-                target.path.display()
-            )),
+            Err(err) => {
+                unverified = true;
+                report.notes.push(format!(
+                    "could not clear {}: {err:#}",
+                    target.path.display()
+                ));
+            }
         }
     }
-    if limited {
-        return Ok(true);
-    }
-    if !report.notes.is_empty() {
-        return Ok(false);
-    }
-    if changed && settle(storage, report)? {
-        return Ok(true);
-    }
-    if report.remaining_bytes == 0 {
-        return Ok(false);
-    }
-    if !config.auto_gc {
-        report
-            .notes
-            .push("compiler cache eviction is disabled".into());
-        return Ok(false);
-    }
+    Ok((cleared, limited, unverified))
+}
 
+fn evict_caches_pass(
+    config: &Config,
+    policy: &Policy,
+    storage: &ManagedStorage,
+    started: std::time::Instant,
+    ignore_age: bool,
+    report: &mut Report,
+) -> Result<bool> {
+    let min_age = if ignore_age {
+        Duration::ZERO
+    } else {
+        policy.other_age()
+    };
     for registration in (0..policy.secondary_caches.len())
         .map(Some)
         .chain(std::iter::once(None))
@@ -470,11 +519,12 @@ fn run_tiers(
                     RegistrationKind::SecondaryCache,
                     index,
                     report.remaining_bytes,
+                    ignore_age,
                 )?
             } else {
                 crate::reclaim_cache::evict_batch(
                     config,
-                    policy.other_age(),
+                    min_age,
                     report.remaining_bytes,
                     CACHE_BATCH,
                 )?
@@ -503,6 +553,129 @@ fn run_tiers(
         }
     }
     Ok(false)
+}
+
+fn run_tiers(
+    config: &Config,
+    policy: &Policy,
+    storage: &ManagedStorage,
+    report: &mut Report,
+) -> Result<bool> {
+    let started = std::time::Instant::now();
+    directory_on_volume(storage, &config.cache_dir)?;
+    let (changed, scratch_pending, mut unverified) =
+        purge_staging_and_scratch(config, policy, storage, started, false, report)?;
+    if report.remaining_bytes == 0 {
+        return Ok(false);
+    }
+    if scratch_pending {
+        return Ok(true);
+    }
+    if changed && settle(storage, report)? {
+        return Ok(true);
+    }
+    if report.remaining_bytes == 0 {
+        return Ok(false);
+    }
+
+    let (cleared_aged, limited, targets_unverified) = clear_targets_pass(
+        config,
+        policy,
+        storage,
+        started,
+        false,
+        MAX_TARGETS_PER_PASS,
+        report,
+    )?;
+    unverified |= targets_unverified;
+    if report.remaining_bytes == 0 {
+        return Ok(false);
+    }
+    if limited {
+        return Ok(true);
+    }
+    if cleared_aged > 0 && settle(storage, report)? {
+        return Ok(true);
+    }
+    if report.remaining_bytes == 0 {
+        return Ok(false);
+    }
+
+    // Aged and orphaned targets did not satisfy the deficit: fall through to
+    // idle young targets while still enforcing every active-use protection.
+    let remaining_budget = MAX_TARGETS_PER_PASS.saturating_sub(cleared_aged);
+    if remaining_budget == 0 {
+        return Ok(true);
+    }
+    let (cleared_young, limited_young, young_unverified) = clear_targets_pass(
+        config,
+        policy,
+        storage,
+        started,
+        true,
+        remaining_budget,
+        report,
+    )?;
+    unverified |= young_unverified;
+    if cleared_young > 0 {
+        report
+            .notes
+            .push("age floor relaxed for idle targets to meet remaining deficit".into());
+    }
+    if report.remaining_bytes == 0 {
+        return Ok(false);
+    }
+    if limited_young {
+        return Ok(true);
+    }
+    if cleared_young > 0 && settle(storage, report)? {
+        return Ok(true);
+    }
+    if report.remaining_bytes == 0 {
+        return Ok(false);
+    }
+    if unverified {
+        return Ok(false);
+    }
+    if !config.auto_gc {
+        report
+            .notes
+            .push("compiler cache eviction is disabled".into());
+        return Ok(false);
+    }
+
+    if evict_caches_pass(config, policy, storage, started, false, report)? {
+        return Ok(true);
+    }
+    if report.remaining_bytes == 0 {
+        return Ok(false);
+    }
+
+    // Aged caches did not satisfy the deficit: fall through to idle young
+    // staging, scratch, and compiler cache entries while keeping active guards.
+    let (young_scratch_changed, young_scratch_pending, _) =
+        purge_staging_and_scratch(config, policy, storage, started, true, report)?;
+    if report.remaining_bytes == 0 {
+        return Ok(false);
+    }
+    if young_scratch_pending {
+        return Ok(true);
+    }
+    if young_scratch_changed && settle(storage, report)? {
+        return Ok(true);
+    }
+    if report.remaining_bytes == 0 {
+        return Ok(false);
+    }
+
+    let before_young_cache = report.cache_bytes_evicted;
+    let pending = evict_caches_pass(config, policy, storage, started, true, report)?;
+    if report.cache_bytes_evicted > before_young_cache {
+        report
+            .notes
+            .push("age floor relaxed for compiler cache to meet remaining deficit".into());
+    }
+    Ok(pending)
 }
 
 fn directory_on_volume(storage: &ManagedStorage, path: &Path) -> Result<fs::Metadata> {
@@ -554,15 +727,16 @@ fn registered_batch(
     kind: RegistrationKind,
     index: usize,
     max_bytes: u64,
+    ignore_age: bool,
 ) -> Result<crate::reclaim_cache::Batch> {
     let (entry, uid) = registration(policy, kind, index)?;
     if uid == crate::platform::current_uid() {
-        return local_registration(config, policy, storage, kind, index, max_bytes);
+        return local_registration(config, policy, storage, kind, index, max_bytes, ignore_age);
     }
-    match ipc::registered_batch(uid, kind, index, max_bytes) {
+    match ipc::registered_batch(uid, kind, index, max_bytes, ignore_age) {
         Err(err) if ipc::unreachable(&err) => {
             ipc::activate_owner(&entry.owner);
-            ipc::registered_batch(uid, kind, index, max_bytes)
+            ipc::registered_batch(uid, kind, index, max_bytes, ignore_age)
         }
         result => result,
     }
@@ -601,15 +775,21 @@ fn local_registration(
     kind: RegistrationKind,
     index: usize,
     max_bytes: u64,
+    ignore_age: bool,
 ) -> Result<crate::reclaim_cache::Batch> {
     let path = registration_path(config, policy, storage, kind, index)?;
+    let min_age = if ignore_age {
+        Duration::ZERO
+    } else {
+        policy.other_age()
+    };
     match kind {
         RegistrationKind::Scratch => {
-            crate::reclaim_cache::purge_registered_scratch(path, policy.other_age(), CACHE_BATCH)
+            crate::reclaim_cache::purge_registered_scratch(path, min_age, CACHE_BATCH)
         }
         RegistrationKind::SecondaryCache => crate::reclaim_cache::evict_batch(
             &secondary_config(config, path),
-            policy.other_age(),
+            min_age,
             max_bytes,
             CACHE_BATCH,
         ),
@@ -628,14 +808,20 @@ fn local_preview(
     storage: &ManagedStorage,
     kind: RegistrationKind,
     index: usize,
+    ignore_age: bool,
 ) -> Result<crate::reclaim_cache::Preview> {
     let path = registration_path(config, policy, storage, kind, index)?;
+    let min_age = if ignore_age {
+        Duration::ZERO
+    } else {
+        policy.other_age()
+    };
     match kind {
         RegistrationKind::Scratch => {
-            crate::reclaim_cache::preview_registered_scratch(path, policy.other_age())
+            crate::reclaim_cache::preview_registered_scratch(path, min_age)
         }
         RegistrationKind::SecondaryCache => {
-            crate::reclaim_cache::preview_evict(&secondary_config(config, path), policy.other_age())
+            crate::reclaim_cache::preview_evict(&secondary_config(config, path), min_age)
         }
     }
 }
@@ -645,12 +831,18 @@ fn preview_tiers(
     policy: &Policy,
     storage: &ManagedStorage,
     own_only: bool,
+    ignore_age: bool,
     report: &mut Report,
 ) {
     let own = crate::platform::current_uid();
+    let min_age = if ignore_age {
+        Duration::ZERO
+    } else {
+        policy.other_age()
+    };
     if !own_only {
         let result = directory_on_volume(storage, &config.cache_dir)
-            .and_then(|_| crate::reclaim_cache::preview_staging(config, policy.other_age()));
+            .and_then(|_| crate::reclaim_cache::preview_staging(config, min_age));
         add_tier_preview(report, "staging", &config.cache_dir, result);
     }
     let entries = [
@@ -664,8 +856,10 @@ fn preview_tiers(
     for (tier, kind, registrations) in entries {
         for (index, registration) in registrations.iter().enumerate() {
             let result = match maintenance_owner_uid(&registration.owner) {
-                Some(uid) if uid == own => local_preview(config, policy, storage, kind, index),
-                Some(uid) if !own_only => ipc::registered_preview(uid, kind, index),
+                Some(uid) if uid == own => {
+                    local_preview(config, policy, storage, kind, index, ignore_age)
+                }
+                Some(uid) if !own_only => ipc::registered_preview(uid, kind, index, ignore_age),
                 None if !own_only => Err(anyhow::anyhow!("unknown reclaim registration owner")),
                 _ => continue,
             };
@@ -674,7 +868,7 @@ fn preview_tiers(
     }
     if !own_only {
         let result = directory_on_volume(storage, &config.cache_dir)
-            .and_then(|_| crate::reclaim_cache::preview_evict(config, policy.other_age()));
+            .and_then(|_| crate::reclaim_cache::preview_evict(config, min_age));
         add_tier_preview(report, "primary-cache", &config.cache_dir, result);
     }
 }

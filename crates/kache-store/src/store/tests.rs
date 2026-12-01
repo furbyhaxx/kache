@@ -16926,6 +16926,68 @@ fn evict_pressure_batch_respects_12h_age_ranking_and_bounds() {
     assert!(store.get(&young_key).unwrap().is_some());
 }
 
+#[test]
+fn evict_pressure_batch_zero_min_age_evicts_young_idle_but_keeps_recent_grace() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let work = tempfile::tempdir().unwrap();
+
+    let put_entry = |key: &str, payload: &[u8], age_sql: &str| {
+        let src = work.path().join(format!("{key}.rlib"));
+        fs::write(&src, payload).unwrap();
+        store
+            .put(
+                key,
+                key,
+                &["lib".into()],
+                &[],
+                "host",
+                "dev",
+                &[(src.clone(), format!("{key}.rlib"))],
+                "",
+                "",
+            )
+            .unwrap();
+        fs::remove_file(&src).unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE entries SET last_accessed = datetime('now', ?1) WHERE cache_key = ?2",
+                params![age_sql, key],
+            )
+            .unwrap();
+    };
+
+    let young_idle_key = "d".repeat(64);
+    let active_recent_key = "e".repeat(64);
+    put_entry(&young_idle_key, &vec![4u8; 32 * 1024], "-10 minutes");
+    put_entry(&active_recent_key, &vec![5u8; 32 * 1024], "-10 seconds");
+
+    // Under 12h min_age, both are blocked as young.
+    let aged_preview = store
+        .preview_pressure_eviction(Duration::from_secs(12 * 3600))
+        .unwrap();
+    assert_eq!(aged_preview.eligible_entries, 0);
+    assert_eq!(aged_preview.skipped_young, 2);
+
+    // Under Duration::ZERO fallback, the 10-minute idle entry is eligible,
+    // while the 10-second entry stays protected by EVICTION_IDLE_GRACE.
+    let relaxed_preview = store.preview_pressure_eviction(Duration::ZERO).unwrap();
+    assert_eq!(relaxed_preview.eligible_entries, 1);
+    assert_eq!(relaxed_preview.skipped_young, 0);
+    assert_eq!(relaxed_preview.skipped_pinned, 1);
+
+    let batch = store
+        .evict_pressure_batch(Duration::ZERO, u64::MAX, 10)
+        .unwrap();
+    assert_eq!(batch.removed_entries, 1);
+    assert_eq!(batch.skipped_pinned, 1);
+    assert!(batch.exhausted);
+    assert!(store.get(&young_idle_key).unwrap().is_none());
+    assert!(store.get(&active_recent_key).unwrap().is_some());
+}
+
 #[cfg(unix)]
 #[test]
 fn evict_pressure_batch_enforces_pins_and_reprobes_shared_blobs() {

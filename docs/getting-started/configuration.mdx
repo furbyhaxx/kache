@@ -358,6 +358,13 @@ List the users whose target inventories share the volume. Each user's Kache
 daemon rechecks and clears its own targets. The maintenance owner needs
 permission to read the volume's quota. An unreadable quota blocks reclaim.
 
+`target_min_age_hours` and `other_idle_hours` set the preferred age floors:
+orphaned targets (deleted checkouts) are eligible immediately, and aged idle
+targets and cache entries are cleared first. When aged and orphaned candidates
+cannot satisfy the remaining deficit, reclaim relaxes those age floors while
+still protecting targets with active leases, Cargo locks, or open process
+handles and cache entries within the short active-use grace window.
+
 The daemon also protects a physical free-space reserve of 64 GiB or 20% of
 the volume limit, whichever is smaller. Pressure from a neighboring subvolume
 only triggers recovery of that reserve. The compiler cache size budget

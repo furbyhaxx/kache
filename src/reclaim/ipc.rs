@@ -43,18 +43,26 @@ enum Request {
     },
     Targets {
         observe: bool,
+        #[serde(default)]
+        ignore_age: bool,
     },
     Clear {
         token: String,
+        #[serde(default)]
+        ignore_age: bool,
     },
     Registered {
         kind: RegistrationKind,
         index: usize,
         max_bytes: u64,
+        #[serde(default)]
+        ignore_age: bool,
     },
     RegisteredPreview {
         kind: RegistrationKind,
         index: usize,
+        #[serde(default)]
+        ignore_age: bool,
     },
     Session {
         id: String,
@@ -146,15 +154,27 @@ pub(super) fn apply_request(config: &Config, goal: Option<u64>) -> Result<Report
     )
 }
 
-pub(super) fn owner_candidates(uid: u32, observe: bool) -> Result<Vec<PressureCandidate>> {
-    exchange(uid, &Request::Targets { observe }, OWNER_TIMEOUT)
+pub(super) fn owner_candidates(
+    uid: u32,
+    observe: bool,
+    ignore_age: bool,
+) -> Result<Vec<PressureCandidate>> {
+    exchange(
+        uid,
+        &Request::Targets {
+            observe,
+            ignore_age,
+        },
+        OWNER_TIMEOUT,
+    )
 }
 
-pub(super) fn owner_apply(uid: u32, token: &str) -> Result<bool> {
+pub(super) fn owner_apply(uid: u32, token: &str, ignore_age: bool) -> Result<bool> {
     exchange(
         uid,
         &Request::Clear {
             token: token.into(),
+            ignore_age,
         },
         OWNER_TIMEOUT,
     )
@@ -165,6 +185,7 @@ pub(super) fn registered_batch(
     kind: RegistrationKind,
     index: usize,
     max_bytes: u64,
+    ignore_age: bool,
 ) -> Result<crate::reclaim_cache::Batch> {
     exchange(
         uid,
@@ -172,6 +193,7 @@ pub(super) fn registered_batch(
             kind,
             index,
             max_bytes,
+            ignore_age,
         },
         OWNER_TIMEOUT,
     )
@@ -181,10 +203,15 @@ pub(super) fn registered_preview(
     uid: u32,
     kind: RegistrationKind,
     index: usize,
+    ignore_age: bool,
 ) -> Result<crate::reclaim_cache::Preview> {
     exchange(
         uid,
-        &Request::RegisteredPreview { kind, index },
+        &Request::RegisteredPreview {
+            kind,
+            index,
+            ignore_age,
+        },
         OWNER_TIMEOUT,
     )
 }
@@ -354,23 +381,36 @@ impl Server {
             Request::Apply { goal } if is_coordinator && peer == self.own => {
                 response(self.run(goal)?.as_ref())
             }
-            Request::Targets { observe } if trusted_owner => {
+            Request::Targets {
+                observe,
+                ignore_age,
+            } if trusted_owner => {
                 let storage = storage()?;
                 crate::managed_targets::unix::verify_mount(&storage)?;
+                let min_age = if ignore_age {
+                    Duration::ZERO
+                } else {
+                    self.policy.target_age()
+                };
                 response(external_reaper::pressure_candidates(
                     &self.config,
                     &storage.mount,
-                    self.policy.target_age(),
+                    min_age,
                     observe,
                 )?)
             }
-            Request::Clear { token } if peer == self.coordinator => {
+            Request::Clear { token, ignore_age } if peer == self.coordinator => {
                 let storage = storage()?;
                 crate::managed_targets::unix::verify_mount(&storage)?;
+                let min_age = if ignore_age {
+                    Duration::ZERO
+                } else {
+                    self.policy.target_age()
+                };
                 response(external_reaper::pressure_apply(
                     &self.config,
                     &storage.mount,
-                    self.policy.target_age(),
+                    min_age,
                     &token,
                 )?)
             }
@@ -378,6 +418,7 @@ impl Server {
                 kind,
                 index,
                 max_bytes,
+                ignore_age,
             } if peer == self.coordinator => {
                 let storage = storage()?;
                 response(local_registration(
@@ -387,11 +428,21 @@ impl Server {
                     kind,
                     index,
                     max_bytes,
+                    ignore_age,
                 )?)
             }
-            Request::RegisteredPreview { kind, index } if peer == self.coordinator => response(
-                local_preview(&self.config, self.policy, &storage()?, kind, index)?,
-            ),
+            Request::RegisteredPreview {
+                kind,
+                index,
+                ignore_age,
+            } if peer == self.coordinator => response(local_preview(
+                &self.config,
+                self.policy,
+                &storage()?,
+                kind,
+                index,
+                ignore_age,
+            )?),
             Request::Session {
                 id,
                 parent,
@@ -704,6 +755,7 @@ mod tests {
                 1001,
                 Request::Clear {
                     token: "token".into(),
+                    ignore_age: false,
                 },
             )
             .unwrap_err();
@@ -715,6 +767,7 @@ mod tests {
                     kind: RegistrationKind::Scratch,
                     index: 0,
                     max_bytes: 1,
+                    ignore_age: false,
                 },
             )
             .unwrap_err();

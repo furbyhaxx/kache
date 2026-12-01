@@ -140,6 +140,35 @@ impl EvictionPolicy for SizePressurePolicy {
     }
 }
 
+/// Size-pressure eviction restricted to entries idle for more than `min_age`.
+///
+/// Reuses [`size_pressure_score`] so pressure reclamation keeps the same
+/// worst-first ranking as normal GC while never touching entries younger than
+/// the configured age floor (or entries with unknown access history).
+pub struct ColdSizePressurePolicy {
+    pub min_age: std::time::Duration,
+}
+
+impl EvictionPolicy for ColdSizePressurePolicy {
+    fn name(&self) -> &'static str {
+        "cold-size-pressure"
+    }
+
+    fn select(&self, candidates: &[EntryFeatures]) -> Vec<String> {
+        let min_idle_hours = self.min_age.as_secs_f64() / 3600.0;
+        let mut ranked: Vec<&EntryFeatures> = candidates
+            .iter()
+            .filter(|e| e.idle_hours > min_idle_hours)
+            .collect();
+        ranked.sort_by(|a, b| {
+            size_pressure_score(a)
+                .partial_cmp(&size_pressure_score(b))
+                .unwrap_or(Ordering::Equal)
+        });
+        ranked.into_iter().map(|e| e.key.clone()).collect()
+    }
+}
+
 /// Retention value per reclaimable byte; **lower is evicted first**
 /// (kunobi-ninja/kache#594, shadow candidate — never the live policy yet).
 ///
@@ -574,6 +603,95 @@ mod tests {
         oldest.reclaimable_bytes = Some(100);
 
         assert_eq!(DuplicatePolicy.select(&[newest, oldest]), vec!["oldest"]);
+    }
+
+    #[test]
+    fn cold_size_pressure_filters_young_and_ranks_eligible_by_score() {
+        let young_huge = EntryFeatures {
+            key: "young-huge".into(),
+            size: 100 * 1024 * 1024,
+            hit_count: 0,
+            idle_hours: 11.5,
+            content_hash: None,
+            committed: true,
+            compile_time_ms: 0,
+            reclaimable_bytes: Some(100 * 1024 * 1024),
+            recently_accessed: false,
+            recently_imported: false,
+        };
+        let boundary = EntryFeatures {
+            key: "exact-boundary".into(),
+            size: 50 * 1024 * 1024,
+            hit_count: 0,
+            idle_hours: 12.0,
+            content_hash: None,
+            committed: true,
+            compile_time_ms: 0,
+            reclaimable_bytes: Some(50 * 1024 * 1024),
+            recently_accessed: false,
+            recently_imported: false,
+        };
+        let cold_hot_small = EntryFeatures {
+            key: "cold-hot-small".into(),
+            size: 1024 * 1024,
+            hit_count: 10,
+            idle_hours: 15.0,
+            content_hash: None,
+            committed: true,
+            compile_time_ms: 0,
+            reclaimable_bytes: Some(1024 * 1024),
+            recently_accessed: false,
+            recently_imported: false,
+        };
+        let cold_large = EntryFeatures {
+            key: "cold-large".into(),
+            size: 50 * 1024 * 1024,
+            hit_count: 1,
+            idle_hours: 13.0,
+            content_hash: None,
+            committed: true,
+            compile_time_ms: 0,
+            reclaimable_bytes: Some(50 * 1024 * 1024),
+            recently_accessed: false,
+            recently_imported: false,
+        };
+        let policy = ColdSizePressurePolicy {
+            min_age: std::time::Duration::from_secs(12 * 3600),
+        };
+        let selected = policy.select(&[young_huge, boundary, cold_hot_small, cold_large]);
+        assert_eq!(selected, vec!["cold-large", "cold-hot-small"]);
+    }
+
+    #[test]
+    fn cold_size_pressure_excludes_unknown_zero_idle_even_with_zero_min_age() {
+        let unknown = EntryFeatures {
+            key: "unknown-history".into(),
+            size: 10 * 1024 * 1024,
+            hit_count: 0,
+            idle_hours: 0.0,
+            content_hash: None,
+            committed: true,
+            compile_time_ms: 0,
+            reclaimable_bytes: Some(10 * 1024 * 1024),
+            recently_accessed: false,
+            recently_imported: false,
+        };
+        let aged = EntryFeatures {
+            key: "aged".into(),
+            size: 1024,
+            hit_count: 0,
+            idle_hours: 0.5,
+            content_hash: None,
+            committed: true,
+            compile_time_ms: 0,
+            reclaimable_bytes: Some(1024),
+            recently_accessed: false,
+            recently_imported: false,
+        };
+        let policy = ColdSizePressurePolicy {
+            min_age: std::time::Duration::ZERO,
+        };
+        assert_eq!(policy.select(&[unknown, aged]), vec!["aged"]);
     }
 
     mod properties {

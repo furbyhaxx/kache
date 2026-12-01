@@ -1284,6 +1284,218 @@ pub struct OrphanSweepStats {
     pub skipped: usize,
 }
 
+/// Outcome of one bounded pressure-reclaim batch on the local store.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PressureEvictBatch {
+    /// Private disk bytes reclaimed by unlinked blobs in this batch.
+    pub removed_bytes: u64,
+    /// Entries removed in this batch.
+    pub removed_entries: usize,
+    /// Eligible entries retained by recency, import, or upload-intent pins.
+    pub skipped_pinned: usize,
+    /// Eligible entries retained because last-ref blobs are still externally shared.
+    pub skipped_shared: usize,
+    /// Eligible entries skipped because removal failed (corrupt meta or contention).
+    pub skipped_errors: usize,
+    /// `true` only when every eligible candidate was visited without hitting
+    /// the batch budget early and without SQLite contention.
+    pub exhausted: bool,
+    /// `true` when SQLite contention prevented completing the batch.
+    pub busy: bool,
+}
+
+/// Outcome of one bounded stale-staging sweep pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagingSweepBatch {
+    /// Bytes of stale staging files unlinked in this batch.
+    pub removed_bytes: u64,
+    /// Stale staging files unlinked in this batch.
+    pub removed_entries: usize,
+    /// Entries skipped due to unlink or directory-read errors.
+    pub skipped_errors: usize,
+    /// `true` only when the full staging directory was scanned without hitting
+    /// `max_entries` early and without directory-read errors.
+    pub exhausted: bool,
+}
+
+/// Read-only preview summary for pressure reclamation (cache, staging, or scratch).
+/// Never mutates files, locks, or observation timestamps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PressurePreview {
+    /// Entries currently eligible for reclamation.
+    pub eligible_entries: usize,
+    /// Estimated reclaimable bytes across `eligible_entries`.
+    pub eligible_bytes: u64,
+    /// Entries currently blocked by `min_age` (or unknown history).
+    pub skipped_young: usize,
+    /// Entries blocked by active pins, locks, imports, or durable upload intents.
+    pub skipped_pinned: usize,
+    /// Entries whose blobs are currently shared with external files.
+    pub skipped_shared: usize,
+    /// Entries that could not be inspected or failed safety checks.
+    pub skipped_errors: usize,
+    /// Seconds until the oldest age-blocked entry reaches `min_age`, if any.
+    pub next_eligible_in_secs: Option<u64>,
+}
+
+impl PressurePreview {
+    /// Merge another preview into `self`, keeping the earliest `next_eligible_in_secs`.
+    pub fn merge(&mut self, other: Self) {
+        self.eligible_entries += other.eligible_entries;
+        self.eligible_bytes += other.eligible_bytes;
+        self.skipped_young += other.skipped_young;
+        self.skipped_pinned += other.skipped_pinned;
+        self.skipped_shared += other.skipped_shared;
+        self.skipped_errors += other.skipped_errors;
+        self.next_eligible_in_secs = match (self.next_eligible_in_secs, other.next_eligible_in_secs)
+        {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+}
+
+/// Read-only preview of [`sweep_stale_staging_dir`]. Never mutates files or timestamps.
+pub fn preview_stale_staging_dir(dir: &Path, min_age: Duration) -> Result<PressurePreview> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            anyhow::bail!(
+                "refusing to preview non-directory staging path {}",
+                dir.display()
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PressurePreview::default());
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspecting staging dir {}", dir.display()));
+        }
+    }
+    let entries =
+        fs::read_dir(dir).with_context(|| format!("reading staging dir {}", dir.display()))?;
+    let now = std::time::SystemTime::now();
+    let mut preview = PressurePreview::default();
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            preview.skipped_errors += 1;
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        match meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+        {
+            Some(age) if age >= min_age => {
+                preview.eligible_entries += 1;
+                preview.eligible_bytes += meta.len();
+            }
+            Some(age) => {
+                preview.skipped_young += 1;
+                let rem = min_age.saturating_sub(age).as_secs().max(1);
+                preview.next_eligible_in_secs = Some(
+                    preview
+                        .next_eligible_in_secs
+                        .map_or(rem, |cur| cur.min(rem)),
+                );
+            }
+            None => {
+                preview.skipped_young += 1;
+            }
+        }
+    }
+    Ok(preview)
+}
+
+/// Reclaim stale regular files directly inside `dir` (never following symlinks),
+/// bounded by `max_entries`. Does not open SQLite, so pressure recovery can
+/// reclaim abandoned staging even under EDQUOT/ENOSPC or before an index exists.
+pub fn sweep_stale_staging_dir(
+    dir: &Path,
+    min_age: Duration,
+    max_entries: usize,
+) -> Result<StagingSweepBatch> {
+    if max_entries == 0 {
+        return Ok(StagingSweepBatch {
+            exhausted: false,
+            ..Default::default()
+        });
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            anyhow::bail!(
+                "refusing to sweep non-directory staging path {}",
+                dir.display()
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StagingSweepBatch {
+                exhausted: true,
+                ..Default::default()
+            });
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspecting staging dir {}", dir.display()));
+        }
+    }
+    let entries =
+        fs::read_dir(dir).with_context(|| format!("reading staging dir {}", dir.display()))?;
+    let now = std::time::SystemTime::now();
+    let mut batch = StagingSweepBatch::default();
+    let mut had_read_error = false;
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(_) => {
+                had_read_error = true;
+                batch.skipped_errors += 1;
+                continue;
+            }
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || !metadata_is_stale(&meta, now, min_age) {
+            continue;
+        }
+        if batch.removed_entries >= max_entries {
+            batch.exhausted = false;
+            return Ok(batch);
+        }
+        let size = meta.len();
+        #[cfg(unix)]
+        let remove_res = fs::remove_file(&path);
+        #[cfg(not(unix))]
+        let remove_res = (|| -> std::io::Result<()> {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(&path, perms)?;
+            fs::remove_file(&path)
+        })();
+        match remove_res {
+            Ok(()) => {
+                batch.removed_entries += 1;
+                batch.removed_bytes += size;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                batch.skipped_errors += 1;
+            }
+        }
+    }
+    batch.exhausted = !had_read_error;
+    Ok(batch)
+}
+
 /// Difference between the derived SQLite blob index and committed entry
 /// metadata, which is the store's authoritative reference graph (#819).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -5268,8 +5480,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         };
         let now = std::time::SystemTime::now();
         for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            if !meta.is_file() {
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
                 continue;
             }
             let age_ok = meta
@@ -5301,6 +5515,16 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
         }
         stats
+    }
+
+    /// Bounded variant of [`Self::sweep_stale_staging`] for pressure reclaim.
+    pub fn sweep_stale_staging_bounded(
+        &self,
+        min_age: Duration,
+        max_entries: usize,
+    ) -> Result<StagingSweepBatch> {
+        self.refuse_write("sweep stale staging")?;
+        sweep_stale_staging_dir(&self.staging_dir(), min_age, max_entries)
     }
 
     /// Unlink key lock files nobody needs: no entry row for the key, unused
@@ -7268,6 +7492,157 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             SweepOrigin::Automatic,
             &mut stop,
         )
+    }
+
+    /// Bounded cache-pressure eviction for the final reclaim tier.
+    ///
+    /// Applies the store's existing [`crate::eviction::size_pressure_score`]
+    /// ranking to entries idle longer than `min_age` (with unknown history
+    /// excluded), enforcing active-access (`min_age.max(EVICTION_IDLE_GRACE)`),
+    /// remote-import (`SweepOrigin::Automatic`), durable-upload, and live
+    /// external-retainer guards. Stops once `max_bytes` of private disk bytes
+    /// or `max_entries` removals are reached so the caller can remeasure real
+    /// volume headroom between batches.
+    pub fn evict_pressure_batch(
+        &self,
+        min_age: Duration,
+        max_bytes: u64,
+        max_entries: usize,
+    ) -> Result<PressureEvictBatch> {
+        use crate::eviction::EvictionPolicy as _;
+
+        self.refuse_write("evict")?;
+        if max_bytes == 0 || max_entries == 0 {
+            return Ok(PressureEvictBatch {
+                exhausted: false,
+                ..Default::default()
+            });
+        }
+        let candidates = match self.eviction_candidates_for(SweepOrigin::Automatic) {
+            Ok(candidates) => candidates,
+            Err(err) if is_sqlite_contention(&err) => {
+                return Ok(PressureEvictBatch {
+                    busy: true,
+                    exhausted: false,
+                    ..Default::default()
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        let policy = crate::eviction::ColdSizePressurePolicy { min_age };
+        let order = policy.select(&candidates);
+        if order.is_empty() {
+            return Ok(PressureEvictBatch {
+                exhausted: true,
+                ..Default::default()
+            });
+        }
+        let by_key: std::collections::HashMap<&str, &crate::eviction::EntryFeatures> =
+            candidates.iter().map(|e| (e.key.as_str(), e)).collect();
+        let durable_upload_keys = self.durable_upload_keys()?;
+        let grace = min_age.max(EVICTION_IDLE_GRACE);
+        let (slice, pause) = self.eviction_pacing;
+        let mut pacer = EvictionWritePacer::new(slice, pause);
+        let mut batch = PressureEvictBatch::default();
+        let mut had_contention = false;
+
+        for key in &order {
+            if batch.removed_entries >= max_entries || batch.removed_bytes >= max_bytes {
+                batch.busy = had_contention;
+                batch.exhausted = false;
+                return Ok(batch);
+            }
+            if durable_upload_keys.contains(key) {
+                batch.skipped_pinned += 1;
+                tracing::debug!(
+                    key = key.as_str(),
+                    "reclaim: retaining entry that backs a durable upload intent"
+                );
+                continue;
+            }
+            let features = by_key.get(key.as_str()).copied();
+            if features.is_some_and(|f| f.recently_accessed || f.recently_imported) {
+                batch.skipped_pinned += 1;
+                continue;
+            }
+            let write_started = std::time::Instant::now();
+            let removal = self.remove_entry_guarded(key, Some(grace));
+            let took = write_started.elapsed();
+            if removal.is_ok()
+                && let Some(pause) = pacer.after_write(took)
+            {
+                std::thread::sleep(pause);
+            }
+            match removal {
+                Ok(GuardedRemoval::Reclaimed(reclaim)) => {
+                    batch.removed_entries += 1;
+                    batch.removed_bytes += reclaim.disk_bytes_reclaimed;
+                    if let Some(f) = features {
+                        self.record_tombstone(f, policy.name(), None);
+                    }
+                }
+                Ok(GuardedRemoval::Skipped) => {
+                    batch.skipped_pinned += 1;
+                }
+                Ok(GuardedRemoval::Unreclaimable) => {
+                    batch.skipped_shared += 1;
+                }
+                Err(err) => {
+                    batch.skipped_errors += 1;
+                    tracing::warn!("reclaim: skipping eviction of {key}: {err:#}");
+                    if is_sqlite_contention(&err) {
+                        had_contention = true;
+                        std::thread::sleep(pacer.after_contention());
+                    }
+                }
+            }
+        }
+        batch.busy = had_contention;
+        batch.exhausted = !had_contention;
+        Ok(batch)
+    }
+
+    /// Read-only preview of [`Self::evict_pressure_batch`]. Safe on a read-only
+    /// store; never mutates SQLite, files, locks, or observation timestamps.
+    pub fn preview_pressure_eviction(&self, min_age: Duration) -> Result<PressurePreview> {
+        let candidates = self.eviction_candidates_for(SweepOrigin::Automatic)?;
+        if candidates.is_empty() {
+            return Ok(PressurePreview::default());
+        }
+        let min_idle_hours = min_age.as_secs_f64() / 3600.0;
+        let durable_upload_keys = self.durable_upload_keys()?;
+        let held = self.held_by_live_files(&candidates)?;
+        let mut preview = PressurePreview::default();
+        for entry in &candidates {
+            if entry.idle_hours <= min_idle_hours {
+                preview.skipped_young += 1;
+                if entry.idle_hours > 0.0 {
+                    let rem = ((min_idle_hours - entry.idle_hours) * 3600.0)
+                        .ceil()
+                        .max(1.0) as u64;
+                    preview.next_eligible_in_secs = Some(
+                        preview
+                            .next_eligible_in_secs
+                            .map_or(rem, |cur| cur.min(rem)),
+                    );
+                }
+                continue;
+            }
+            if durable_upload_keys.contains(&entry.key)
+                || entry.recently_accessed
+                || entry.recently_imported
+            {
+                preview.skipped_pinned += 1;
+                continue;
+            }
+            if held.contains_key(&entry.key) {
+                preview.skipped_shared += 1;
+                continue;
+            }
+            preview.eligible_entries += 1;
+            preview.eligible_bytes += entry.reclaimable_bytes.unwrap_or(entry.size).max(0) as u64;
+        }
+        Ok(preview)
     }
 
     /// Evict entries older than the given duration.

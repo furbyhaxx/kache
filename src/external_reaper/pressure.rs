@@ -822,6 +822,80 @@ fn recover_quarantine(
     recover_quarantine_locked(config, backing, adoption_id)
 }
 
+pub(super) fn pressure_observe(config: &Config, mount: &Path) -> anyhow::Result<usize> {
+    pressure_observe_at(config, mount, SystemTime::now())
+}
+
+pub(super) fn pressure_observe_at(
+    config: &Config,
+    mount: &Path,
+    now: SystemTime,
+) -> anyhow::Result<usize> {
+    let mount_canon =
+        fs::canonicalize(mount).with_context(|| format!("resolving mount {}", mount.display()))?;
+    let mount_meta = fs::metadata(&mount_canon)
+        .with_context(|| format!("reading mount metadata {}", mount_canon.display()))?;
+    ensure!(
+        mount_meta.is_dir(),
+        "mount is not a directory: {}",
+        mount_canon.display()
+    );
+    let mount_dev = mount_meta.dev();
+    let now_secs = system_time_secs(now).unwrap_or(0);
+
+    let store_config: crate::store::Config = config.into();
+    let adoptions = Store::read_adoptions(&store_config)?;
+    if adoptions.is_empty() {
+        return Ok(0);
+    }
+    let observations = load_observations_readonly(config);
+    let managed = load_managed_context(&mount_canon, mount_dev, now_secs);
+
+    let mut seen_inodes = HashSet::new();
+    let mut observed = 0usize;
+    for adoption in adoptions {
+        let Some(backing) = resolve_adoption_backing(config, &adoption, &observations) else {
+            continue;
+        };
+        let Ok(backing_meta) = backing.file.metadata() else {
+            continue;
+        };
+        if backing_meta.dev() != mount_dev
+            || backing.path == mount_canon
+            || !backing.path.starts_with(&mount_canon)
+        {
+            continue;
+        }
+        if !seen_inodes.insert((backing_meta.dev(), backing_meta.ino())) {
+            continue;
+        }
+        let Ok(mut inspection) = inspect_backing(&backing, now_secs) else {
+            continue;
+        };
+        if inspection.has_quarantine && !inspection.has_legacy_aside {
+            let lease_scope = managed.get(&backing.path).map(|m| m.lease_scope.as_path());
+            if recover_quarantine(config, &backing, adoption.id, lease_scope).is_ok()
+                && let Ok(refreshed) = inspect_backing(&backing, now_secs)
+            {
+                inspection = refreshed;
+            }
+        }
+        if resolve_generation(
+            config,
+            &adoption,
+            backing_meta.ino(),
+            &inspection,
+            now_secs,
+            true,
+        )?
+        .is_some()
+        {
+            observed += 1;
+        }
+    }
+    Ok(observed)
+}
+
 pub(super) fn pressure_candidates(
     config: &Config,
     mount: &Path,
@@ -889,11 +963,23 @@ pub(super) fn pressure_candidates_at(
         let mut inspection = match inspect_backing(&backing, now_secs) {
             Ok(inspection) => inspection,
             Err(error) => {
-                tracing::debug!(
-                    target = %backing.path.display(),
-                    reason = %error,
-                    "skipping unreadable backing during pressure scan"
+                let token = candidate_token(
+                    &adoption,
+                    backing_meta.dev(),
+                    backing_meta.ino(),
+                    mount_dev,
+                    0,
+                    now_secs,
                 );
+                candidates.push(PressureCandidate {
+                    token,
+                    path: backing.path,
+                    estimated_bytes: 0,
+                    generation_age_secs: 0,
+                    last_use_secs: 0,
+                    orphaned,
+                    blocked: Some(format!("incomplete: unreadable backing: {error}")),
+                });
                 continue;
             }
         };

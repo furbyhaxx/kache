@@ -2,8 +2,8 @@
 
 use super::{
     PressureCandidate,
-    linux::{entries, set_while_admitting},
-    pressure::{pressure_apply_at, pressure_candidates_at},
+    linux::{Backing, Quarantine, entries, rename_entry, set_while_admitting},
+    pressure::{pressure_apply_at, pressure_candidates_at, pressure_observe_at},
 };
 use crate::{config::Config, store::Store};
 use std::{
@@ -476,4 +476,51 @@ fn volume_scoping_orphan_status_and_no_four_per_hour_throttle() {
             .join("debug/deps/libdemo-0123456789abcdef.rlib")
             .exists()
     );
+}
+
+#[test]
+fn pressure_observe_warms_generation_and_recovers_verified_quarantine_without_deleting() {
+    let f = PressureFixture::new();
+    let origin = f.generation_origin();
+    let origin_secs = origin.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let now = UNIX_EPOCH + Duration::from_secs(origin_secs + 7 * 3600);
+
+    // Simulate an interrupted verified quarantine left behind after a crash.
+    {
+        let backing = Backing::open(&f.target).unwrap();
+        let store = Store::open(&f.config).unwrap();
+        let adoption = store.verify_adoption(&backing.file).unwrap().unwrap();
+        let quarantine = Quarantine::create(&backing, adoption.id).unwrap();
+        rename_entry(
+            &backing.file,
+            &quarantine.file,
+            std::ffi::OsStr::new("debug"),
+        )
+        .unwrap();
+        quarantine.file.sync_all().unwrap();
+        backing.file.sync_all().unwrap();
+    }
+    assert!(!f.target.join("debug").exists());
+
+    // Read-only preview reports the interrupted quarantine as blocked without mutating.
+    let preview = pressure_candidates_at(&f.config, &f.mount, SIX_HOURS, false, now).unwrap();
+    assert_eq!(preview.len(), 1);
+    assert!(
+        preview[0]
+            .blocked
+            .as_deref()
+            .is_some_and(|b| b.contains("interrupted quarantine"))
+    );
+    assert!(!f.target.join("debug").exists());
+
+    // Warm observation restores the verified quarantine and persists the generation record
+    // without deleting the target outputs.
+    let observed = pressure_observe_at(&f.config, &f.mount, now).unwrap();
+    assert_eq!(observed, 1);
+    assert!(
+        f.target
+            .join("debug/deps/libdemo-0123456789abcdef.rlib")
+            .exists()
+    );
+    assert!(f.config.runtime_dir.join("target-generations").is_dir());
 }

@@ -81,6 +81,21 @@ pub(crate) fn pressure_apply(
     }
 }
 
+/// Warm local target generation records and recover verified interrupted quarantines
+/// under `mount` without byte-size walks, procfs scans, or deletion.
+#[allow(dead_code)]
+pub(crate) fn pressure_observe(config: &Config, mount: &Path) -> anyhow::Result<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        pressure::pressure_observe(config, mount)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (config, mount);
+        Ok(0)
+    }
+}
+
 pub(crate) fn run(config: &Config, trigger: Trigger<'_>) -> bool {
     #[cfg(target_os = "linux")]
     {

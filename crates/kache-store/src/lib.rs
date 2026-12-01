@@ -13,6 +13,7 @@ mod index_compaction;
 pub mod link;
 pub mod markers;
 pub mod opcounts;
+pub mod safe_dir;
 pub mod scratch;
 pub mod sharing;
 mod store;

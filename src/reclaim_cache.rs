@@ -4,27 +4,30 @@
 //! All three tiers are strictly separated:
 //! - [`purge_staging`] / [`preview_staging`]: tier 1 Kache-owned abandoned
 //!   staging (`store/staging/`, `store/staging/handoff/cc-*`, and top-level
-//!   `cache_dir/*.tmp` / `.tmp*`). Never touches `upload-queue/`.
+//!   `cache_dir/*.tmp` / `.tmp*`). On Unix every directory hop is pinned with
+//!   `O_DIRECTORY | O_NOFOLLOW` on the same filesystem (`st_dev`, skipping
+//!   nested mounts and symlinks), active-use is checked via Linux `/proc`, and
+//!   all removals run strictly fd-relative (`unlinkat`) after re-verifying
+//!   original `(dev, ino)` identity. Never touches `upload-queue/`.
 //! - [`purge_registered_scratch`] / [`preview_registered_scratch`]: tier 1
 //!   explicitly registered disposable build scratch, owned by the calling UID,
-//!   with explicit `flock` active-use protection and full-subtree idle checks.
+//!   requiring the explicit producer lock protocol, Linux `/proc` active-use
+//!   verification, full-subtree idle checks, and fd-relative removal.
 //! - [`evict_batch`] / [`preview_evict`]: final-tier cold compiler cache
-//!   eviction, applying the store's existing `size_pressure_score` ranking to
-//!   entries idle longer than `min_age`, preserving recency, import, durable
-//!   upload, and external-retainer guards. Never holds `gc.lock` across calls
-//!   so the coordinator can remeasure real Btrfs/filesystem progress between
-//!   bounded batches.
+//!   eviction, validating store directory layout against symlink/mount escapes,
+//!   applying `size_pressure_score` over entries idle longer than `min_age`,
+//!   and preserving recency, import, durable-upload, and external-retainer
+//!   guards. Never holds `gc.lock` across calls so the coordinator can
+//!   remeasure real Btrfs/filesystem progress between bounded batches.
 
 use crate::config::Config;
-use crate::store::{
-    PressureEvictBatch, PressurePreview, STAGING_SWEEP_GRACE, Store, StoreLock,
-    preview_stale_staging_dir, sweep_stale_staging_dir,
-};
-use anyhow::{Context, Result};
+use crate::store::{PressureEvictBatch, PressurePreview, STAGING_SWEEP_GRACE, Store, StoreLock};
+#[cfg(not(unix))]
+use crate::store::{preview_stale_staging_dir, sweep_stale_staging_dir};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// Outcome of one bounded reclaim batch (cache eviction, staging purge, or
 /// registered scratch purge). Serializable for bounded owner-local RPC replies.
@@ -36,8 +39,8 @@ pub(crate) struct Batch {
     /// Number of entries removed in this batch (distinguishes zero-byte
     /// removals from no-op).
     pub removed_entries: usize,
-    /// Eligible entries retained by active pins, locks, imports, or durable
-    /// upload intents.
+    /// Eligible entries retained by active pins, locks, open handles, imports,
+    /// or durable upload intents.
     pub skipped_pinned: usize,
     /// Eligible entries retained because last-ref blobs are still shared
     /// externally.
@@ -78,7 +81,8 @@ pub(crate) struct Preview {
     pub eligible_bytes: u64,
     /// Entries currently blocked by `min_age` (or unknown history).
     pub skipped_young: usize,
-    /// Entries blocked by active pins, locks, imports, or durable upload intents.
+    /// Entries blocked by active pins, locks, open handles, imports, or durable
+    /// upload intents.
     pub skipped_pinned: usize,
     /// Entries whose blobs are currently shared with external files.
     pub skipped_shared: usize,
@@ -170,10 +174,12 @@ pub(crate) fn preview_evict(config: &Config, min_age: Duration) -> Result<Previe
 /// Reclaim one bounded batch of stale, abandoned Kache-owned staging files and
 /// orphaned daemon-publish handoff directories.
 ///
-/// Acquires `gc.lock` non-blockingly when `store/` exists (without opening
-/// SQLite, so recovery still works under EDQUOT/ENOSPC), enforces at least
-/// [`STAGING_SWEEP_GRACE`], never follows symlinks, and never touches
-/// `upload-queue/`.
+/// Pins `cache_dir`, `store/`, `store/staging/`, and `store/staging/handoff/`
+/// with `O_DIRECTORY | O_NOFOLLOW` on Unix (refusing symlink swaps and nested
+/// mounts), acquires `gc.lock` non-blockingly when `store/` exists without
+/// opening SQLite, enforces at least [`STAGING_SWEEP_GRACE`], verifies
+/// active-use via Linux `/proc`, and unlinks strictly fd-relatively after
+/// re-verifying original `(dev, ino)` identity. Never touches `upload-queue/`.
 pub(crate) fn purge_staging(
     config: &Config,
     min_age: Duration,
@@ -186,82 +192,64 @@ pub(crate) fn purge_staging(
         });
     }
     let effective_min_age = min_age.max(STAGING_SWEEP_GRACE);
-    let _gc_lock = if config.store_dir().is_dir() {
-        match StoreLock::try_acquire(&config.store_dir().join("gc.lock"))? {
-            Some(lock) => Some(lock),
-            None => {
-                return Ok(Batch {
-                    busy: true,
-                    exhausted: false,
-                    ..Default::default()
-                });
+
+    #[cfg(unix)]
+    {
+        unix_staging::purge(config, effective_min_age, max_entries)
+    }
+    #[cfg(not(unix))]
+    {
+        let _gc_lock = if config.store_dir().is_dir() {
+            match StoreLock::try_acquire(&config.store_dir().join("gc.lock"))? {
+                Some(lock) => Some(lock),
+                None => {
+                    return Ok(Batch {
+                        busy: true,
+                        exhausted: false,
+                        ..Default::default()
+                    });
+                }
             }
-        }
-    } else {
-        None
-    };
-
-    let mut total = Batch {
-        exhausted: true,
-        ..Default::default()
-    };
-
-    // 1. Put-phase staging files under `store/staging/`.
-    let staging_dir = config.store_dir().join("staging");
-    let staging = sweep_stale_staging_dir(&staging_dir, effective_min_age, max_entries)?;
-    total.removed_bytes += staging.removed_bytes;
-    total.removed_entries += staging.removed_entries;
-    total.skipped_errors += staging.skipped_errors;
-    total.exhausted &= staging.exhausted;
-    if !total.exhausted {
-        return Ok(total);
+        } else {
+            None
+        };
+        let staging = sweep_stale_staging_dir(
+            &config.store_dir().join("staging"),
+            effective_min_age,
+            max_entries,
+        )?;
+        Ok(Batch {
+            removed_bytes: staging.removed_bytes,
+            removed_entries: staging.removed_entries,
+            skipped_pinned: staging.skipped_pinned,
+            skipped_shared: 0,
+            skipped_errors: staging.skipped_errors,
+            exhausted: staging.exhausted,
+            busy: false,
+        })
     }
-
-    // 2. Abandoned wrapper-to-daemon cc handoff directories under `store/staging/handoff/cc-*`.
-    let remaining = max_entries.saturating_sub(total.removed_entries);
-    let handoff_dir = crate::daemon_publish::handoff_dir(config);
-    let handoff = sweep_abandoned_handoffs_bounded(&handoff_dir, effective_min_age, remaining)?;
-    total.removed_bytes += handoff.removed_bytes;
-    total.removed_entries += handoff.removed_entries;
-    total.skipped_errors += handoff.skipped_errors;
-    total.exhausted &= handoff.exhausted;
-    if !total.exhausted {
-        return Ok(total);
-    }
-
-    // 3. Top-level stale temp files directly inside `cache_dir` (`.tmp*` / `*.tmp`).
-    let remaining = max_entries.saturating_sub(total.removed_entries);
-    let top_tmp = sweep_stale_top_level_temps(&config.cache_dir, effective_min_age, remaining)?;
-    total.removed_bytes += top_tmp.removed_bytes;
-    total.removed_entries += top_tmp.removed_entries;
-    total.skipped_errors += top_tmp.skipped_errors;
-    total.exhausted &= top_tmp.exhausted;
-
-    Ok(total)
 }
 
 /// Read-only preview of [`purge_staging`]. Never mutates files, locks, or
 /// observation timestamps.
 pub(crate) fn preview_staging(config: &Config, min_age: Duration) -> Result<Preview> {
     let effective_min_age = min_age.max(STAGING_SWEEP_GRACE);
-    let mut preview = Preview::from(preview_stale_staging_dir(
-        &config.store_dir().join("staging"),
-        effective_min_age,
-    )?);
-    preview.merge(preview_abandoned_handoffs(
-        &crate::daemon_publish::handoff_dir(config),
-        effective_min_age,
-    )?);
-    preview.merge(preview_stale_top_level_temps(
-        &config.cache_dir,
-        effective_min_age,
-    )?);
-    Ok(preview)
+    #[cfg(unix)]
+    {
+        unix_staging::preview(config, effective_min_age)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Preview::from(preview_stale_staging_dir(
+            &config.store_dir().join("staging"),
+            effective_min_age,
+        )?))
+    }
 }
 
-/// Remove one bounded batch of stale, unheld entries inside an explicitly
-/// registered disposable scratch root. Must be invoked under the configured
-/// owner's UID after coordinator/daemon path and mount verification.
+/// Remove one bounded batch of stale, lock-protocol-enrolled entries inside an
+/// explicitly registered disposable scratch root. Must be invoked under the
+/// configured owner's UID after coordinator/daemon path and mount verification.
 pub(crate) fn purge_registered_scratch(
     root: &Path,
     min_age: Duration,
@@ -277,295 +265,445 @@ pub(crate) fn preview_registered_scratch(root: &Path, min_age: Duration) -> Resu
     Ok(preview.into())
 }
 
-fn is_top_level_temp_name(name: &str) -> bool {
-    name.starts_with(".tmp") || name.ends_with(".tmp")
-}
+#[cfg(unix)]
+mod unix_staging {
+    use super::*;
+    use crate::store::{preview_stale_staging_pinned, sweep_stale_staging_pinned};
+    use kache_store::filesystem::PathIdentity;
+    use kache_store::safe_dir::{EntryKind, PinnedDir, procfs_inodes_in_use};
+    use std::collections::HashSet;
+    use std::ffi::CString;
+    use std::time::SystemTime;
 
-fn sweep_stale_top_level_temps(
-    cache_dir: &Path,
-    min_age: Duration,
-    max_entries: usize,
-) -> Result<Batch> {
-    match fs::symlink_metadata(cache_dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => {
-            return Ok(Batch {
-                exhausted: true,
-                ..Default::default()
-            });
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Batch {
-                exhausted: true,
-                ..Default::default()
-            });
-        }
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("inspecting cache dir {}", cache_dir.display()));
-        }
+    fn is_top_level_temp_name(name: &str) -> bool {
+        name.starts_with(".tmp") || name.ends_with(".tmp")
     }
-    let entries = fs::read_dir(cache_dir)
-        .with_context(|| format!("reading cache dir {}", cache_dir.display()))?;
-    let now = SystemTime::now();
-    let mut batch = Batch::default();
-    let mut had_read_error = false;
-    for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            had_read_error = true;
-            batch.skipped_errors += 1;
-            continue;
-        };
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if !is_top_level_temp_name(name) {
-            continue;
+
+    struct HandoffInspect {
+        newest_mtime: SystemTime,
+        bytes: u64,
+        children: Vec<(CString, PathIdentity, u64)>,
+        inodes: HashSet<PathIdentity>,
+    }
+
+    /// Inspect a pinned `cc-*` handoff directory strictly fd-relatively.
+    /// Handoff request dirs are flat (snapshot files + `pending`/`accepted`
+    /// receipt); symlinks, nested dirs, special files, or mount crossings are
+    /// refused.
+    fn inspect_handoff_request(dir: &PinnedDir) -> Option<HandoffInspect> {
+        let mut newest = dir.modified()?;
+        let mut bytes = 0u64;
+        let mut children = Vec::new();
+        let mut inodes = HashSet::new();
+        inodes.insert(dir.identity());
+
+        let names = dir.read_dir_names().ok()?;
+        for name in names {
+            let st = dir.fstatat_nofollow(&name).ok()?;
+            if st.kind != EntryKind::File || st.identity.device != dir.identity().device {
+                return None;
+            }
+            let mtime = st.modified?;
+            if mtime > newest {
+                newest = mtime;
+            }
+            bytes = bytes.saturating_add(st.size);
+            inodes.insert(st.identity);
+            children.push((name, st.identity, st.size));
         }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.file_type().is_file() {
-            continue;
+
+        Some(HandoffInspect {
+            newest_mtime: newest,
+            bytes,
+            children,
+            inodes,
+        })
+    }
+
+    fn sweep_handoffs_pinned(
+        handoff_dir: &PinnedDir,
+        min_age: Duration,
+        max_entries: usize,
+    ) -> Result<Batch> {
+        let names = handoff_dir.read_dir_names()?;
+        let now = SystemTime::now();
+        let mut batch = Batch::default();
+
+        for c_name in names {
+            let Ok(name) = c_name.to_str() else {
+                continue;
+            };
+            if !name.starts_with("cc-") {
+                continue;
+            }
+            let st = match handoff_dir.fstatat_nofollow(&c_name) {
+                Ok(st) => st,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    batch.skipped_errors += 1;
+                    continue;
+                }
+            };
+            if st.kind != EntryKind::Dir || st.identity.device != handoff_dir.identity().device {
+                batch.skipped_errors += 1;
+                continue;
+            }
+            let req_dir = match handoff_dir.open_child_dir(&c_name) {
+                Ok(Some(d)) => d,
+                Ok(None) => continue,
+                Err(_) => {
+                    batch.skipped_errors += 1;
+                    continue;
+                }
+            };
+            if req_dir.identity() != st.identity {
+                batch.skipped_errors += 1;
+                continue;
+            }
+            let Some(info) = inspect_handoff_request(&req_dir) else {
+                batch.skipped_errors += 1;
+                continue;
+            };
+            if !now
+                .duration_since(info.newest_mtime)
+                .is_ok_and(|age| age >= min_age)
+            {
+                continue;
+            }
+            let in_use =
+                procfs_inodes_in_use(&info.inodes, &[handoff_dir.raw_fd(), req_dir.raw_fd()])?;
+            if !in_use.is_empty() {
+                batch.skipped_pinned += 1;
+                continue;
+            }
+            if batch.removed_entries >= max_entries {
+                batch.exhausted = false;
+                return Ok(batch);
+            }
+            // Re-verify mtime and children immediately before fd-relative removal.
+            let Some(re_info) = inspect_handoff_request(&req_dir) else {
+                batch.skipped_errors += 1;
+                continue;
+            };
+            if !SystemTime::now()
+                .duration_since(re_info.newest_mtime)
+                .is_ok_and(|age| age >= min_age)
+            {
+                batch.skipped_pinned += 1;
+                continue;
+            }
+            let mut all_unlinked = true;
+            for (child_name, child_id, _) in &re_info.children {
+                if !info.inodes.contains(child_id)
+                    || !req_dir.unlink_file_checked(child_name, *child_id)?
+                {
+                    all_unlinked = false;
+                }
+            }
+            drop(req_dir);
+            if all_unlinked && handoff_dir.remove_empty_dir_checked(&c_name, st.identity)? {
+                batch.removed_entries += 1;
+                batch.removed_bytes += re_info.bytes;
+            } else {
+                batch.skipped_errors += 1;
+            }
         }
-        let stale = meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age >= min_age);
-        if !stale {
-            continue;
+        batch.exhausted = true;
+        Ok(batch)
+    }
+
+    fn preview_handoffs_pinned(handoff_dir: &PinnedDir, min_age: Duration) -> Result<Preview> {
+        let names = handoff_dir.read_dir_names()?;
+        let now = SystemTime::now();
+        let mut preview = Preview::default();
+
+        for c_name in names {
+            let Ok(name) = c_name.to_str() else {
+                continue;
+            };
+            if !name.starts_with("cc-") {
+                continue;
+            }
+            let st = match handoff_dir.fstatat_nofollow(&c_name) {
+                Ok(st) => st,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    preview.skipped_errors += 1;
+                    continue;
+                }
+            };
+            if st.kind != EntryKind::Dir || st.identity.device != handoff_dir.identity().device {
+                preview.skipped_errors += 1;
+                continue;
+            }
+            let req_dir = match handoff_dir.open_child_dir(&c_name) {
+                Ok(Some(d)) => d,
+                Ok(None) => continue,
+                Err(_) => {
+                    preview.skipped_errors += 1;
+                    continue;
+                }
+            };
+            let Some(info) = inspect_handoff_request(&req_dir) else {
+                preview.skipped_errors += 1;
+                continue;
+            };
+            match now.duration_since(info.newest_mtime) {
+                Ok(age) if age >= min_age => {
+                    let in_use = procfs_inodes_in_use(
+                        &info.inodes,
+                        &[handoff_dir.raw_fd(), req_dir.raw_fd()],
+                    )?;
+                    if !in_use.is_empty() {
+                        preview.skipped_pinned += 1;
+                    } else {
+                        preview.eligible_entries += 1;
+                        preview.eligible_bytes += info.bytes;
+                    }
+                }
+                Ok(age) => {
+                    preview.skipped_young += 1;
+                    let rem = min_age.saturating_sub(age).as_secs().max(1);
+                    preview.next_eligible_in_secs = Some(
+                        preview
+                            .next_eligible_in_secs
+                            .map_or(rem, |cur| cur.min(rem)),
+                    );
+                }
+                Err(_) => preview.skipped_young += 1,
+            }
         }
-        if batch.removed_entries >= max_entries {
-            batch.exhausted = false;
+        Ok(preview)
+    }
+
+    fn sweep_top_level_temps_pinned(
+        cache_dir: &PinnedDir,
+        min_age: Duration,
+        max_entries: usize,
+    ) -> Result<Batch> {
+        let names = cache_dir.read_dir_names()?;
+        let now = SystemTime::now();
+        let mut batch = Batch::default();
+        let mut candidates = Vec::new();
+
+        for c_name in names {
+            let Ok(name) = c_name.to_str() else {
+                continue;
+            };
+            if !is_top_level_temp_name(name) {
+                continue;
+            }
+            let Ok(st) = cache_dir.fstatat_nofollow(&c_name) else {
+                continue;
+            };
+            if st.kind != EntryKind::File || st.identity.device != cache_dir.identity().device {
+                continue;
+            }
+            let stale = st
+                .modified
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= min_age);
+            if stale {
+                candidates.push((c_name, st));
+            }
+        }
+
+        if candidates.is_empty() {
+            batch.exhausted = true;
             return Ok(batch);
         }
-        let size = meta.len();
-        match fs::remove_file(&path) {
-            Ok(()) => {
-                batch.removed_entries += 1;
-                batch.removed_bytes += size;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => batch.skipped_errors += 1,
-        }
-    }
-    batch.exhausted = !had_read_error;
-    Ok(batch)
-}
 
-fn preview_stale_top_level_temps(cache_dir: &Path, min_age: Duration) -> Result<Preview> {
-    match fs::symlink_metadata(cache_dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => return Ok(Preview::default()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Preview::default()),
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("inspecting cache dir {}", cache_dir.display()));
+        let targets: HashSet<_> = candidates.iter().map(|(_, s)| s.identity).collect();
+        let in_use = procfs_inodes_in_use(&targets, &[cache_dir.raw_fd()])?;
+
+        for (c_name, st) in candidates {
+            if in_use.contains(&st.identity) {
+                batch.skipped_pinned += 1;
+                continue;
+            }
+            if batch.removed_entries >= max_entries {
+                batch.exhausted = false;
+                return Ok(batch);
+            }
+            let Ok(re_st) = cache_dir.fstatat_nofollow(&c_name) else {
+                continue;
+            };
+            let still_stale = re_st.kind == EntryKind::File
+                && re_st.identity == st.identity
+                && re_st
+                    .modified
+                    .and_then(|m| SystemTime::now().duration_since(m).ok())
+                    .is_some_and(|age| age >= min_age);
+            if !still_stale {
+                batch.skipped_pinned += 1;
+                continue;
+            }
+            match cache_dir.unlink_file_checked(&c_name, st.identity) {
+                Ok(true) => {
+                    batch.removed_entries += 1;
+                    batch.removed_bytes += re_st.size;
+                }
+                Ok(false) => {}
+                Err(_) => batch.skipped_errors += 1,
+            }
         }
+        batch.exhausted = true;
+        Ok(batch)
     }
-    let entries = fs::read_dir(cache_dir)
-        .with_context(|| format!("reading cache dir {}", cache_dir.display()))?;
-    let now = SystemTime::now();
-    let mut preview = Preview::default();
-    for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            preview.skipped_errors += 1;
-            continue;
-        };
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if !is_top_level_temp_name(name) {
-            continue;
+
+    fn preview_top_level_temps_pinned(cache_dir: &PinnedDir, min_age: Duration) -> Result<Preview> {
+        let names = cache_dir.read_dir_names()?;
+        let now = SystemTime::now();
+        let mut preview = Preview::default();
+        let mut candidates = Vec::new();
+
+        for c_name in names {
+            let Ok(name) = c_name.to_str() else {
+                continue;
+            };
+            if !is_top_level_temp_name(name) {
+                continue;
+            }
+            let Ok(st) = cache_dir.fstatat_nofollow(&c_name) else {
+                continue;
+            };
+            if st.kind != EntryKind::File || st.identity.device != cache_dir.identity().device {
+                continue;
+            }
+            match st.modified.and_then(|m| now.duration_since(m).ok()) {
+                Some(age) if age >= min_age => candidates.push(st),
+                Some(age) => {
+                    preview.skipped_young += 1;
+                    let rem = min_age.saturating_sub(age).as_secs().max(1);
+                    preview.next_eligible_in_secs = Some(
+                        preview
+                            .next_eligible_in_secs
+                            .map_or(rem, |cur| cur.min(rem)),
+                    );
+                }
+                None => preview.skipped_young += 1,
+            }
         }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.file_type().is_file() {
-            continue;
+
+        if !candidates.is_empty() {
+            let targets: HashSet<_> = candidates.iter().map(|s| s.identity).collect();
+            let in_use = procfs_inodes_in_use(&targets, &[cache_dir.raw_fd()])?;
+            for st in candidates {
+                if in_use.contains(&st.identity) {
+                    preview.skipped_pinned += 1;
+                } else {
+                    preview.eligible_entries += 1;
+                    preview.eligible_bytes += st.size;
+                }
+            }
         }
-        match meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
+        Ok(preview)
+    }
+
+    pub(super) fn purge(
+        config: &Config,
+        effective_min_age: Duration,
+        max_entries: usize,
+    ) -> Result<Batch> {
+        let Some(cache_dir) = PinnedDir::open_chain(&config.cache_dir, &[])? else {
+            return Ok(Batch {
+                exhausted: true,
+                ..Default::default()
+            });
+        };
+
+        let store_dir = cache_dir.open_child_dir(c"store")?;
+        let _gc_lock = if store_dir.is_some() {
+            match StoreLock::try_acquire(&config.store_dir().join("gc.lock"))? {
+                Some(lock) => Some(lock),
+                None => {
+                    return Ok(Batch {
+                        busy: true,
+                        exhausted: false,
+                        ..Default::default()
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut total = Batch {
+            exhausted: true,
+            ..Default::default()
+        };
+
+        // 1. Put-phase staging files under pinned `cache_dir -> store -> staging`.
+        if let Some(ref store) = store_dir
+            && let Some(staging) = store.open_child_dir(c"staging")?
         {
-            Some(age) if age >= min_age => {
-                preview.eligible_entries += 1;
-                preview.eligible_bytes += meta.len();
+            let swept = sweep_stale_staging_pinned(&staging, effective_min_age, max_entries)?;
+            total.removed_bytes += swept.removed_bytes;
+            total.removed_entries += swept.removed_entries;
+            total.skipped_pinned += swept.skipped_pinned;
+            total.skipped_errors += swept.skipped_errors;
+            total.exhausted &= swept.exhausted;
+            if !total.exhausted {
+                return Ok(total);
             }
-            Some(age) => {
-                preview.skipped_young += 1;
-                let rem = min_age.saturating_sub(age).as_secs().max(1);
-                preview.next_eligible_in_secs = Some(
-                    preview
-                        .next_eligible_in_secs
-                        .map_or(rem, |cur| cur.min(rem)),
-                );
+
+            // 2. Abandoned cc handoff dirs under pinned `staging -> handoff`.
+            if let Some(handoff) = staging.open_child_dir(c"handoff")? {
+                let remaining = max_entries.saturating_sub(total.removed_entries);
+                let swept_h = sweep_handoffs_pinned(&handoff, effective_min_age, remaining)?;
+                total.removed_bytes += swept_h.removed_bytes;
+                total.removed_entries += swept_h.removed_entries;
+                total.skipped_pinned += swept_h.skipped_pinned;
+                total.skipped_errors += swept_h.skipped_errors;
+                total.exhausted &= swept_h.exhausted;
+                if !total.exhausted {
+                    return Ok(total);
+                }
             }
-            None => {
-                preview.skipped_young += 1;
-            }
         }
-    }
-    Ok(preview)
-}
 
-fn handoff_newest_mtime(dir: &Path) -> Option<(SystemTime, u64)> {
-    let dir_meta = fs::symlink_metadata(dir).ok()?;
-    if !dir_meta.file_type().is_dir() {
-        return None;
-    }
-    let mut newest = dir_meta.modified().ok()?;
-    let mut bytes = 0u64;
-    for entry_res in fs::read_dir(dir).ok()? {
-        let entry = entry_res.ok()?;
-        let meta = fs::symlink_metadata(entry.path()).ok()?;
-        if meta.file_type().is_symlink() {
-            return None;
-        }
-        let mtime = meta.modified().ok()?;
-        if mtime > newest {
-            newest = mtime;
-        }
-        if meta.file_type().is_file() {
-            bytes = bytes.saturating_add(meta.len());
-        }
-    }
-    Some((newest, bytes))
-}
+        // 3. Top-level stale temp files directly inside pinned `cache_dir`.
+        let remaining = max_entries.saturating_sub(total.removed_entries);
+        let top_tmp = sweep_top_level_temps_pinned(&cache_dir, effective_min_age, remaining)?;
+        total.removed_bytes += top_tmp.removed_bytes;
+        total.removed_entries += top_tmp.removed_entries;
+        total.skipped_pinned += top_tmp.skipped_pinned;
+        total.skipped_errors += top_tmp.skipped_errors;
+        total.exhausted &= top_tmp.exhausted;
 
-fn sweep_abandoned_handoffs_bounded(
-    handoff_dir: &Path,
-    min_age: Duration,
-    max_entries: usize,
-) -> Result<Batch> {
-    match fs::symlink_metadata(handoff_dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => {
-            anyhow::bail!(
-                "refusing to sweep non-directory handoff path {}",
-                handoff_dir.display()
-            );
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Batch {
-                exhausted: true,
-                ..Default::default()
-            });
-        }
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("inspecting handoff dir {}", handoff_dir.display()));
-        }
+        Ok(total)
     }
-    let entries = fs::read_dir(handoff_dir)
-        .with_context(|| format!("reading handoff dir {}", handoff_dir.display()))?;
-    let now = SystemTime::now();
-    let mut batch = Batch::default();
-    let mut had_read_error = false;
 
-    for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            had_read_error = true;
-            batch.skipped_errors += 1;
-            continue;
+    pub(super) fn preview(config: &Config, effective_min_age: Duration) -> Result<Preview> {
+        let Some(cache_dir) = PinnedDir::open_chain(&config.cache_dir, &[])? else {
+            return Ok(Preview::default());
         };
-        let path = entry.path();
-        let is_request = entry.file_name().to_string_lossy().starts_with("cc-")
-            && fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_dir());
-        if !is_request {
-            continue;
-        }
-        let Some((newest, bytes)) = handoff_newest_mtime(&path) else {
-            batch.skipped_errors += 1;
-            continue;
-        };
-        if !now.duration_since(newest).is_ok_and(|age| age >= min_age) {
-            continue;
-        }
-        if batch.removed_entries >= max_entries {
-            batch.exhausted = false;
-            return Ok(batch);
-        }
-        match fs::remove_dir_all(&path) {
-            Ok(()) => {
-                batch.removed_entries += 1;
-                batch.removed_bytes += bytes;
+        let mut preview = Preview::default();
+        if let Some(store) = cache_dir.open_child_dir(c"store")?
+            && let Some(staging) = store.open_child_dir(c"staging")?
+        {
+            preview.merge(Preview::from(preview_stale_staging_pinned(
+                &staging,
+                effective_min_age,
+            )?));
+            if let Some(handoff) = staging.open_child_dir(c"handoff")? {
+                preview.merge(preview_handoffs_pinned(&handoff, effective_min_age)?);
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => batch.skipped_errors += 1,
         }
+        preview.merge(preview_top_level_temps_pinned(
+            &cache_dir,
+            effective_min_age,
+        )?);
+        Ok(preview)
     }
-    batch.exhausted = !had_read_error;
-    Ok(batch)
-}
-
-fn preview_abandoned_handoffs(handoff_dir: &Path, min_age: Duration) -> Result<Preview> {
-    match fs::symlink_metadata(handoff_dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => {
-            anyhow::bail!(
-                "refusing to preview non-directory handoff path {}",
-                handoff_dir.display()
-            );
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Preview::default()),
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("inspecting handoff dir {}", handoff_dir.display()));
-        }
-    }
-    let entries = fs::read_dir(handoff_dir)
-        .with_context(|| format!("reading handoff dir {}", handoff_dir.display()))?;
-    let now = SystemTime::now();
-    let mut preview = Preview::default();
-
-    for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            preview.skipped_errors += 1;
-            continue;
-        };
-        let path = entry.path();
-        let is_request = entry.file_name().to_string_lossy().starts_with("cc-")
-            && fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_dir());
-        if !is_request {
-            continue;
-        }
-        let Some((newest, bytes)) = handoff_newest_mtime(&path) else {
-            preview.skipped_errors += 1;
-            continue;
-        };
-        match now.duration_since(newest) {
-            Ok(age) if age >= min_age => {
-                preview.eligible_entries += 1;
-                preview.eligible_bytes += bytes;
-            }
-            Ok(age) => {
-                preview.skipped_young += 1;
-                let rem = min_age.saturating_sub(age).as_secs().max(1);
-                preview.next_eligible_in_secs = Some(
-                    preview
-                        .next_eligible_in_secs
-                        .map_or(rem, |cur| cur.min(rem)),
-                );
-            }
-            Err(_) => {
-                preview.skipped_young += 1;
-            }
-        }
-    }
-    Ok(preview)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use filetime::{FileTime, set_file_mtime};
+    use std::fs;
+    use std::time::SystemTime;
 
     fn test_config(dir: &Path) -> Config {
         crate::test_support::test_config(dir.to_path_buf())
@@ -652,5 +790,24 @@ mod tests {
         assert!(batch2.exhausted);
         assert!(young_stage.exists());
         assert!(upload_intent.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_staging_refuses_symlinked_staging_or_handoff_component() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = test_config(tmp.path());
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("keep.tmp");
+        fs::write(&victim, b"secret").unwrap();
+        set_age(&victim, Duration::from_secs(24 * 3600));
+
+        fs::create_dir_all(cfg.store_dir()).unwrap();
+        std::os::unix::fs::symlink(&outside, cfg.store_dir().join("staging")).unwrap();
+
+        let res = purge_staging(&cfg, Duration::from_secs(12 * 3600), 16);
+        assert!(res.is_err(), "symlinked staging/ must be refused");
+        assert!(victim.exists());
     }
 }

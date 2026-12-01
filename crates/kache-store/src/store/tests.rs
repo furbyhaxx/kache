@@ -17078,3 +17078,89 @@ fn sweep_stale_staging_dir_is_bounded_symlink_safe_and_counts_zero_byte_files() 
         assert!(fs::symlink_metadata(staging.join("link.tmp")).is_ok());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn evict_pressure_batch_refuses_symlinked_entry_dir_and_blobs_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let work = tempfile::tempdir().unwrap();
+
+    let key = "9".repeat(64);
+    let src = work.path().join("lib.rlib");
+    fs::write(&src, b"payload").unwrap();
+    store
+        .put(
+            &key,
+            "crate9",
+            &["lib".into()],
+            &[],
+            "host",
+            "dev",
+            &[(src.clone(), "lib.rlib".into())],
+            "",
+            "",
+        )
+        .unwrap();
+    fs::remove_file(&src).unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE entries SET last_accessed = datetime('now', '-24 hours') WHERE cache_key = ?1",
+            params![key],
+        )
+        .unwrap();
+
+    // Swap the entry directory for a symlink pointing outside the store.
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("keep.txt");
+    fs::write(&victim, b"do-not-delete").unwrap();
+    let entry_dir = store.entry_dir(&key);
+    fs::remove_dir_all(&entry_dir).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &entry_dir).unwrap();
+
+    let min_age = Duration::from_secs(12 * 3600);
+    let batch = store.evict_pressure_batch(min_age, u64::MAX, 16).unwrap();
+    assert_eq!(batch.removed_entries, 0);
+    assert_eq!(batch.skipped_errors, 1);
+    assert!(victim.exists(), "symlink target outside store must survive");
+
+    // Swap `store/blobs` for a symlink -> both evict and preview must fail closed.
+    let blobs = config.store_dir().join("blobs");
+    fs::remove_dir_all(&blobs).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &blobs).unwrap();
+    assert!(store.evict_pressure_batch(min_age, u64::MAX, 16).is_err());
+    assert!(store.preview_pressure_eviction(min_age).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sweep_stale_staging_dir_defers_open_file_via_procfs() {
+    let dir = tempfile::tempdir().unwrap();
+    let staging = dir.path().join("staging");
+    fs::create_dir_all(&staging).unwrap();
+
+    let held_path = staging.join("in-flight.tmp");
+    fs::write(&held_path, b"active-staging").unwrap();
+    let old = filetime::FileTime::from_unix_time(100, 0);
+    filetime::set_file_mtime(&held_path, old).unwrap();
+
+    let handle = fs::File::open(&held_path).unwrap();
+    let min_age = Duration::from_secs(3600);
+
+    let preview = preview_stale_staging_dir(&staging, min_age).unwrap();
+    assert_eq!(preview.eligible_entries, 0);
+    assert_eq!(preview.skipped_pinned, 1);
+
+    let batch = sweep_stale_staging_dir(&staging, min_age, 8).unwrap();
+    assert_eq!(batch.removed_entries, 0);
+    assert_eq!(batch.skipped_pinned, 1);
+    assert!(held_path.exists());
+
+    drop(handle);
+    let batch = sweep_stale_staging_dir(&staging, min_age, 8).unwrap();
+    assert_eq!(batch.removed_entries, 1);
+    assert_eq!(batch.removed_bytes, b"active-staging".len() as u64);
+    assert!(!held_path.exists());
+}

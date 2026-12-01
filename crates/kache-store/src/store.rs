@@ -279,19 +279,25 @@ fn is_blob_hash_name(name: &str) -> bool {
 
 /// Best-effort unlink of a blob file (clears read-only first).
 fn unlink_blob(blob: &Path) {
-    if blob.exists() {
-        if let Ok(meta) = fs::metadata(blob) {
-            let mut perms = meta.permissions();
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(blob, perms);
-        }
-        if fs::remove_file(blob).is_err() && blob.exists() {
-            // Removal can fail transiently on Windows (sharing violation /
-            // delete-pending). The surviving blob may share an inode with a
-            // live build output (insert/restore hardlinks), so re-arm the
-            // read-only guard rather than leaving a writable blob behind.
-            set_blob_readonly(blob);
-        }
+    let Ok(meta) = fs::symlink_metadata(blob) else {
+        return;
+    };
+    if !meta.file_type().is_file() {
+        return;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = meta.permissions();
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(blob, perms);
+    }
+    if fs::remove_file(blob).is_err() && fs::symlink_metadata(blob).is_ok() {
+        // Removal can fail transiently on Windows (sharing violation /
+        // delete-pending). The surviving blob may share an inode with a
+        // live build output (insert/restore hardlinks), so re-arm the
+        // read-only guard rather than leaving a writable blob behind.
+        #[cfg(not(unix))]
+        set_blob_readonly(blob);
     }
 }
 
@@ -1311,10 +1317,12 @@ pub struct StagingSweepBatch {
     pub removed_bytes: u64,
     /// Stale staging files unlinked in this batch.
     pub removed_entries: usize,
+    /// Stale staging files deferred because a live process still holds them open.
+    pub skipped_pinned: usize,
     /// Entries skipped due to unlink or directory-read errors.
     pub skipped_errors: usize,
     /// `true` only when the full staging directory was scanned without hitting
-    /// `max_entries` early and without directory-read errors.
+    /// `max_entries` early and without directory-read or procfs errors.
     pub exhausted: bool,
 }
 
@@ -1355,48 +1363,30 @@ impl PressurePreview {
     }
 }
 
-/// Read-only preview of [`sweep_stale_staging_dir`]. Never mutates files or timestamps.
-pub fn preview_stale_staging_dir(dir: &Path, min_age: Duration) -> Result<PressurePreview> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => {
-            anyhow::bail!(
-                "refusing to preview non-directory staging path {}",
-                dir.display()
-            );
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PressurePreview::default());
-        }
-        Err(err) => {
-            return Err(err).with_context(|| format!("inspecting staging dir {}", dir.display()));
-        }
-    }
-    let entries =
-        fs::read_dir(dir).with_context(|| format!("reading staging dir {}", dir.display()))?;
+/// Read-only preview of [`sweep_stale_staging_pinned`] over an already-pinned
+/// staging directory descriptor. Never follows symlinks or mutates timestamps.
+#[cfg(unix)]
+pub fn preview_stale_staging_pinned(
+    dir: &crate::safe_dir::PinnedDir,
+    min_age: Duration,
+) -> Result<PressurePreview> {
+    use crate::safe_dir::{EntryKind, procfs_inodes_in_use};
+    use std::collections::HashSet;
+
+    let names = dir.read_dir_names()?;
     let now = std::time::SystemTime::now();
     let mut preview = PressurePreview::default();
-    for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            preview.skipped_errors += 1;
+    let mut stale_candidates = Vec::new();
+
+    for name in names {
+        let Ok(st) = dir.fstatat_nofollow(&name) else {
             continue;
         };
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.file_type().is_file() {
+        if st.kind != EntryKind::File || st.identity.device != dir.identity().device {
             continue;
         }
-        match meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-        {
-            Some(age) if age >= min_age => {
-                preview.eligible_entries += 1;
-                preview.eligible_bytes += meta.len();
-            }
+        match st.modified.and_then(|m| now.duration_since(m).ok()) {
+            Some(age) if age >= min_age => stale_candidates.push(st),
             Some(age) => {
                 preview.skipped_young += 1;
                 let rem = min_age.saturating_sub(age).as_secs().max(1);
@@ -1406,12 +1396,175 @@ pub fn preview_stale_staging_dir(dir: &Path, min_age: Duration) -> Result<Pressu
                         .map_or(rem, |cur| cur.min(rem)),
                 );
             }
-            None => {
-                preview.skipped_young += 1;
+            None => preview.skipped_young += 1,
+        }
+    }
+
+    if !stale_candidates.is_empty() {
+        let targets: HashSet<_> = stale_candidates.iter().map(|s| s.identity).collect();
+        let in_use = procfs_inodes_in_use(&targets, &[dir.raw_fd()])?;
+        for st in stale_candidates {
+            if in_use.contains(&st.identity) {
+                preview.skipped_pinned += 1;
+            } else {
+                preview.eligible_entries += 1;
+                preview.eligible_bytes += st.size;
             }
         }
     }
     Ok(preview)
+}
+
+/// Reclaim stale regular files directly inside an already-pinned staging
+/// directory descriptor, verifying active-use via Linux `/proc` and re-checking
+/// original `(dev, ino)` identity before `unlinkat`.
+#[cfg(unix)]
+pub fn sweep_stale_staging_pinned(
+    dir: &crate::safe_dir::PinnedDir,
+    min_age: Duration,
+    max_entries: usize,
+) -> Result<StagingSweepBatch> {
+    use crate::safe_dir::{EntryKind, procfs_inodes_in_use};
+    use std::collections::HashSet;
+
+    if max_entries == 0 {
+        return Ok(StagingSweepBatch {
+            exhausted: false,
+            ..Default::default()
+        });
+    }
+    let names = dir.read_dir_names()?;
+    let now = std::time::SystemTime::now();
+    let mut batch = StagingSweepBatch::default();
+    let mut stale_candidates = Vec::new();
+
+    for name in names {
+        let Ok(st) = dir.fstatat_nofollow(&name) else {
+            continue;
+        };
+        if st.kind != EntryKind::File || st.identity.device != dir.identity().device {
+            continue;
+        }
+        let stale = st
+            .modified
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= min_age);
+        if stale {
+            stale_candidates.push((name, st));
+        }
+    }
+
+    if stale_candidates.is_empty() {
+        batch.exhausted = true;
+        return Ok(batch);
+    }
+
+    let targets: HashSet<_> = stale_candidates.iter().map(|(_, s)| s.identity).collect();
+    let in_use = procfs_inodes_in_use(&targets, &[dir.raw_fd()])?;
+
+    for (name, st) in stale_candidates {
+        if in_use.contains(&st.identity) {
+            batch.skipped_pinned += 1;
+            continue;
+        }
+        if batch.removed_entries >= max_entries {
+            batch.exhausted = false;
+            return Ok(batch);
+        }
+        // Re-verify mtime and identity immediately before fd-relative unlink.
+        let Ok(re_st) = dir.fstatat_nofollow(&name) else {
+            continue;
+        };
+        let still_stale = re_st.kind == EntryKind::File
+            && re_st.identity == st.identity
+            && re_st
+                .modified
+                .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
+                .is_some_and(|age| age >= min_age);
+        if !still_stale {
+            batch.skipped_pinned += 1;
+            continue;
+        }
+        match dir.unlink_file_checked(&name, st.identity) {
+            Ok(true) => {
+                batch.removed_entries += 1;
+                batch.removed_bytes += re_st.size;
+            }
+            Ok(false) => {}
+            Err(_) => batch.skipped_errors += 1,
+        }
+    }
+
+    batch.exhausted = true;
+    Ok(batch)
+}
+
+/// Read-only preview of [`sweep_stale_staging_dir`]. Never mutates files or timestamps.
+pub fn preview_stale_staging_dir(dir: &Path, min_age: Duration) -> Result<PressurePreview> {
+    #[cfg(unix)]
+    {
+        let Some(pinned) = crate::safe_dir::PinnedDir::open_chain(dir, &[])? else {
+            return Ok(PressurePreview::default());
+        };
+        preview_stale_staging_pinned(&pinned, min_age)
+    }
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                anyhow::bail!(
+                    "refusing to preview non-directory staging path {}",
+                    dir.display()
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PressurePreview::default());
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("inspecting staging dir {}", dir.display()));
+            }
+        }
+        let entries =
+            fs::read_dir(dir).with_context(|| format!("reading staging dir {}", dir.display()))?;
+        let now = std::time::SystemTime::now();
+        let mut preview = PressurePreview::default();
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                preview.skipped_errors += 1;
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            match meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+            {
+                Some(age) if age >= min_age => {
+                    preview.eligible_entries += 1;
+                    preview.eligible_bytes += meta.len();
+                }
+                Some(age) => {
+                    preview.skipped_young += 1;
+                    let rem = min_age.saturating_sub(age).as_secs().max(1);
+                    preview.next_eligible_in_secs = Some(
+                        preview
+                            .next_eligible_in_secs
+                            .map_or(rem, |cur| cur.min(rem)),
+                    );
+                }
+                None => preview.skipped_young += 1,
+            }
+        }
+        Ok(preview)
+    }
 }
 
 /// Reclaim stale regular files directly inside `dir` (never following symlinks),
@@ -1422,78 +1575,95 @@ pub fn sweep_stale_staging_dir(
     min_age: Duration,
     max_entries: usize,
 ) -> Result<StagingSweepBatch> {
-    if max_entries == 0 {
-        return Ok(StagingSweepBatch {
-            exhausted: false,
-            ..Default::default()
-        });
-    }
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => {
-            anyhow::bail!(
-                "refusing to sweep non-directory staging path {}",
-                dir.display()
-            );
+    #[cfg(unix)]
+    {
+        if max_entries == 0 {
+            return Ok(StagingSweepBatch {
+                exhausted: false,
+                ..Default::default()
+            });
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        let Some(pinned) = crate::safe_dir::PinnedDir::open_chain(dir, &[])? else {
             return Ok(StagingSweepBatch {
                 exhausted: true,
                 ..Default::default()
             });
-        }
-        Err(err) => {
-            return Err(err).with_context(|| format!("inspecting staging dir {}", dir.display()));
-        }
+        };
+        sweep_stale_staging_pinned(&pinned, min_age, max_entries)
     }
-    let entries =
-        fs::read_dir(dir).with_context(|| format!("reading staging dir {}", dir.display()))?;
-    let now = std::time::SystemTime::now();
-    let mut batch = StagingSweepBatch::default();
-    let mut had_read_error = false;
-    for entry_res in entries {
-        let entry = match entry_res {
-            Ok(entry) => entry,
-            Err(_) => {
-                had_read_error = true;
-                batch.skipped_errors += 1;
+    #[cfg(not(unix))]
+    {
+        if max_entries == 0 {
+            return Ok(StagingSweepBatch {
+                exhausted: false,
+                ..Default::default()
+            });
+        }
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                anyhow::bail!(
+                    "refusing to sweep non-directory staging path {}",
+                    dir.display()
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(StagingSweepBatch {
+                    exhausted: true,
+                    ..Default::default()
+                });
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("inspecting staging dir {}", dir.display()));
+            }
+        }
+        let entries =
+            fs::read_dir(dir).with_context(|| format!("reading staging dir {}", dir.display()))?;
+        let now = std::time::SystemTime::now();
+        let mut batch = StagingSweepBatch::default();
+        let mut had_read_error = false;
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(_) => {
+                    had_read_error = true;
+                    batch.skipped_errors += 1;
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() || !metadata_is_stale(&meta, now, min_age) {
                 continue;
             }
-        };
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.file_type().is_file() || !metadata_is_stale(&meta, now, min_age) {
-            continue;
-        }
-        if batch.removed_entries >= max_entries {
-            batch.exhausted = false;
-            return Ok(batch);
-        }
-        let size = meta.len();
-        #[cfg(unix)]
-        let remove_res = fs::remove_file(&path);
-        #[cfg(not(unix))]
-        let remove_res = (|| -> std::io::Result<()> {
-            let mut perms = meta.permissions();
-            perms.set_readonly(false);
-            fs::set_permissions(&path, perms)?;
-            fs::remove_file(&path)
-        })();
-        match remove_res {
-            Ok(()) => {
-                batch.removed_entries += 1;
-                batch.removed_bytes += size;
+            if batch.removed_entries >= max_entries {
+                batch.exhausted = false;
+                return Ok(batch);
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {
-                batch.skipped_errors += 1;
+            let size = meta.len();
+            let remove_res = (|| -> std::io::Result<()> {
+                let mut perms = meta.permissions();
+                perms.set_readonly(false);
+                fs::set_permissions(&path, perms)?;
+                fs::remove_file(&path)
+            })();
+            match remove_res {
+                Ok(()) => {
+                    batch.removed_entries += 1;
+                    batch.removed_bytes += size;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    batch.skipped_errors += 1;
+                }
             }
         }
+        batch.exhausted = !had_read_error;
+        Ok(batch)
     }
-    batch.exhausted = !had_read_error;
-    Ok(batch)
 }
 
 /// Difference between the derived SQLite blob index and committed entry
@@ -7494,6 +7664,46 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         )
     }
 
+    /// Verify that `cache_dir`, `store/`, optional `store/blobs/`, and optional
+    /// `upload-queue/` are real directories on the same filesystem (no symlinks
+    /// or nested mounts), returning the pinned `store/` directory on Unix.
+    #[cfg(unix)]
+    fn validate_store_layout_pinned(&self) -> Result<Option<crate::safe_dir::PinnedDir>> {
+        let Some(store_dir) =
+            crate::safe_dir::PinnedDir::open_chain(&self.config.cache_dir, &["store"])?
+        else {
+            return Ok(None);
+        };
+        // Validate `store/blobs` and `upload-queue` if they exist.
+        let _ = store_dir.open_child_dir(c"blobs")?;
+        let _ = crate::safe_dir::PinnedDir::open_chain(&self.config.cache_dir, &["upload-queue"])?;
+        Ok(Some(store_dir))
+    }
+
+    /// Verify a candidate entry directory under pinned `store/` is a valid
+    /// cache key, a real directory on the same filesystem (not a symlink or
+    /// nested mount), and has a non-symlink `meta.json` if present.
+    #[cfg(unix)]
+    fn entry_dir_is_safe_in_store(store_dir: &crate::safe_dir::PinnedDir, cache_key: &str) -> bool {
+        if !kache_format::is_valid_cache_key(cache_key) {
+            return false;
+        }
+        let Ok(c_key) = std::ffi::CString::new(cache_key) else {
+            return false;
+        };
+        let Ok(Some(entry_dir)) = store_dir.open_child_dir(&c_key) else {
+            return false;
+        };
+        match entry_dir.fstatat_nofollow(c"meta.json") {
+            Ok(st) => {
+                st.kind == crate::safe_dir::EntryKind::File
+                    && st.identity.device == store_dir.identity().device
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
+
     /// Bounded cache-pressure eviction for the final reclaim tier.
     ///
     /// Applies the store's existing [`crate::eviction::size_pressure_score`]
@@ -7518,6 +7728,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 ..Default::default()
             });
         }
+        #[cfg(unix)]
+        let pinned_store = self.validate_store_layout_pinned()?;
         let candidates = match self.eviction_candidates_for(SweepOrigin::Automatic) {
             Ok(candidates) => candidates,
             Err(err) if is_sqlite_contention(&err) => {
@@ -7565,6 +7777,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 batch.skipped_pinned += 1;
                 continue;
             }
+            #[cfg(unix)]
+            if let Some(ref store_dir) = pinned_store
+                && !Self::entry_dir_is_safe_in_store(store_dir, key)
+            {
+                batch.skipped_errors += 1;
+                tracing::warn!(
+                    key = key.as_str(),
+                    "reclaim: refusing eviction of entry with unsafe or symlinked directory"
+                );
+                continue;
+            }
             let write_started = std::time::Instant::now();
             let removal = self.remove_entry_guarded(key, Some(grace));
             let took = write_started.elapsed();
@@ -7605,6 +7828,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// Read-only preview of [`Self::evict_pressure_batch`]. Safe on a read-only
     /// store; never mutates SQLite, files, locks, or observation timestamps.
     pub fn preview_pressure_eviction(&self, min_age: Duration) -> Result<PressurePreview> {
+        #[cfg(unix)]
+        let _pinned_store = self.validate_store_layout_pinned()?;
         let candidates = self.eviction_candidates_for(SweepOrigin::Automatic)?;
         if candidates.is_empty() {
             return Ok(PressurePreview::default());
@@ -8623,10 +8848,13 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             // propagates (#510). The logical removal is already committed, so
             // the failure leaves only an unindexed directory — recoverable —
             // never a live row whose files are gone.
+            #[cfg(not(unix))]
             if let Ok(entries) = fs::read_dir(&entry_dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if let Ok(meta) = fs::metadata(&path) {
+                    if let Ok(meta) = fs::symlink_metadata(&path)
+                        && meta.file_type().is_file()
+                    {
                         let mut perms = meta.permissions();
                         perms.set_readonly(false);
                         let _ = fs::set_permissions(&path, perms);

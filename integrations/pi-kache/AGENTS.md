@@ -19,9 +19,9 @@ Shared TypeScript harness adapter for `omp`, Pi (`pi-bolt`), and `PiG` (`@furbyh
 - Read-only status: `kache targets status --json` and `kache reclaim --dry-run --json` (`src/reclaim/{mod,policy}.rs`: `Report`, `Sample`, `Goal`, `targets[]` `PressureCandidate`, `notes`, and local-only fallback).
 
 ## Harness Hook Support
-- `session_start`, `session_shutdown`, `registerTool`, `registerCommand`: verified live in `omp`, `pi-bolt`, and `pig`.
-- `session_switch`: registered defensively (`try/catch`), verified in unit tests; not triggered in headless RPC smoke runs.
-- Missing cross-harness hooks: no portable worktree-change hook or implicit shell-command lease hook exists across all three harnesses; explicit `kache_leased_exec` is the supported execution path.
+- `session_start`, `session_shutdown`, `registerTool`, `registerCommand`: verified live in `omp`, `pi-bolt`, `pi`, and `pig`.
+- `session_switch`: registered only on `omp` (detected via `registerFileWriteFallback`); Pi (`pi`, `pi-bolt`) and `PiG` removed `session_switch` and re-fire `session_start` on switch.
+- Missing cross-harness hooks: no portable worktree-change hook or implicit shell-command lease hook exists across harnesses; explicit `kache_leased_exec` is the supported execution path.
 ## Invariants
 - Keep all session state inside `registerKacheAdapter()`, never module-level (`omp` invokes the entry point once per session, including subagents, in one process).
 - Never shell-interpolate `argv`; always spawn with `shell: false`.
@@ -34,4 +34,4 @@ Shared TypeScript harness adapter for `omp`, Pi (`pi-bolt`), and `PiG` (`@furbyh
 cd integrations/pi-kache
 bun run check
 ```
-Runs Biome (`lint`), TypeScript 7 (`typecheck`), unit tests, and isolated live checks against installed `kache`, `omp`, `pi-bolt`, and `pig`.
+Runs Biome (`lint`), TypeScript 7 (`typecheck`), unit tests, and isolated live checks against installed `kache`, `omp`, `pi-bolt`, `pi`, and `pig`.

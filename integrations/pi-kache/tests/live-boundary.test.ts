@@ -176,7 +176,7 @@ describe("live kache CLI boundary", () => {
 });
 
 describe("live installed harnesses (isolated)", () => {
-  for (const harness of ["omp", "pi-bolt", "pig"] as const) {
+  for (const harness of ["omp", "pi-bolt", "pi", "pig"] as const) {
     test.if(commandExists(harness))(
       `${harness}: registers /kache-status, resolves child worktree cwd from nested subdir, reports start+end, handles forced SIGKILL crash PID, and skips --no-session`,
       async () => {

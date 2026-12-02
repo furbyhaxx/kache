@@ -51,11 +51,11 @@ Inspect the current checkout's backing and reclaim status:
 
 ## Harness hook support
 
-| Capability | omp | pi-bolt | PiG | Notes |
+| Capability | omp | pi / pi-bolt | PiG | Notes |
 |---|---|---|---|---|
-| `session_start` / `session_shutdown` | Verified | Verified | Verified | Reports resolved checkout/worktree root and host PID; skipped on `--no-session`. |
+| `session_start` / `session_shutdown` | Verified | Verified | Verified | Reports resolved checkout/worktree root and host PID; skipped on `--no-session`. Pi (`pi`, `pi-bolt`) and PiG also re-fire `session_start` on switch. |
 | `kache_leased_exec` / `kache_target_status` / `/kache-status` | Verified | Verified | Verified | Explicit structured execution and read-only status/preview. |
-| `session_switch` | Best-effort | Best-effort | Best-effort | Registered defensively; not exercised by headless RPC smoke runs. |
+| `session_switch` | Best-effort | Not registered | Not registered | Registered only when the omp API surface is detected; Pi and PiG removed `session_switch`. |
 | Worktree-change / implicit shell lease hook | Missing | Missing | Missing | Use explicit `kache_leased_exec` rather than rewriting shell commands. |
 ## Enabling in a harness
 

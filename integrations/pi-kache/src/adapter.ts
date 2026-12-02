@@ -63,6 +63,7 @@ export interface AdapterOptions {
   readonly kacheBin?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly resolvePid?: () => number | undefined;
+  readonly registerSessionSwitch?: boolean;
 }
 
 interface ActiveSessionMapping {
@@ -166,12 +167,19 @@ export function registerKacheAdapter(pi: HarnessApi, options: AdapterOptions = {
     void syncSession(ctx);
   });
 
-  try {
-    pi.on("session_switch", (_event, ctx) => {
-      void syncSession(ctx);
-    });
-  } catch {
-    // Some harnesses do not expose `session_switch`; `session_start` still runs.
+  // Pi (pi-bolt, pi-rs) and PiG removed `session_switch` and re-fire `session_start` on switch;
+  // only omp still emits `session_switch` separately.
+  const registerSessionSwitch =
+    options.registerSessionSwitch ??
+    ("registerFileWriteFallback" in pi && typeof pi.registerFileWriteFallback === "function");
+  if (registerSessionSwitch) {
+    try {
+      pi.on("session_switch", (_event, ctx) => {
+        void syncSession(ctx);
+      });
+    } catch {
+      // Ignore if the harness rejects `session_switch`; `session_start` still runs.
+    }
   }
 
   pi.on("session_shutdown", async () => {

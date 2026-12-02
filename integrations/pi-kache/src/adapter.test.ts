@@ -155,7 +155,7 @@ describe("registerKacheAdapter", () => {
     expect(endCalls[0]?.args).not.toContain("child-b");
   });
 
-  test("switches session checkout cleanly on session_switch", async () => {
+  test("switches session checkout cleanly on subsequent session_start without registering session_switch on Pi harnesses", async () => {
     const dir = makeTempDir();
     const repoA = join(dir, "repo-a");
     const repoB = join(dir, "repo-b");
@@ -166,6 +166,57 @@ describe("registerKacheAdapter", () => {
 
     const harness = new FakeHarness();
     registerKacheAdapter(harness, { kacheBin: fakeBin, resolvePid: () => 2001 });
+
+    expect(harness.handlers.has("session_switch")).toBe(false);
+
+    await harness.emit(
+      "session_start",
+      { reason: "startup" },
+      {
+        cwd: repoA,
+        sessionManager: {
+          getSessionFile: () => "/tmp/s/2026-12-01_aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.jsonl",
+          getSessionId: () => "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        },
+      },
+    );
+    await waitForCalls(logPath, 1);
+
+    await harness.emit(
+      "session_start",
+      { reason: "resume" },
+      {
+        cwd: repoB,
+        sessionManager: {
+          getSessionFile: () => "/tmp/s/2026-12-01_bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.jsonl",
+          getSessionId: () => "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        },
+      },
+    );
+    await waitForCalls(logPath, 3);
+
+    const calls = readCalls(logPath);
+    expect(calls[0]?.cwd).toBe(repoA);
+    expect(calls[1]?.cwd).toBe(repoA);
+    expect(calls[1]?.args).toContain("--end");
+    expect(calls[2]?.cwd).toBe(repoB);
+    expect(calls[2]?.args).toContain("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+  });
+
+  test("switches session checkout cleanly on session_switch for omp harnesses", async () => {
+    const dir = makeTempDir();
+    const repoA = join(dir, "repo-a");
+    const repoB = join(dir, "repo-b");
+    mkdirSync(repoA);
+    mkdirSync(repoB);
+    const logPath = join(dir, "calls.jsonl");
+    const fakeBin = makeFakeKache(dir, logPath);
+
+    const harness = new FakeHarness();
+    Object.assign(harness, { registerFileWriteFallback: () => {} });
+    registerKacheAdapter(harness, { kacheBin: fakeBin, resolvePid: () => 2001 });
+
+    expect(harness.handlers.has("session_switch")).toBe(true);
 
     await harness.emit(
       "session_start",

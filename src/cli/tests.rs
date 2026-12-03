@@ -10868,8 +10868,10 @@ fn adoption_reconciliation_stale_poison_requires_reviewed_release() {
         Store::read_adoptions(&(&config).into()).unwrap(),
         inventory_before
     );
+    let child = moved.join("child");
+    fs::create_dir(&child).unwrap();
     let error = store
-        .adopt_external_target(&unrelated, std::slice::from_ref(&root))
+        .adopt_external_target(&child, std::slice::from_ref(&root))
         .unwrap_err();
     let diagnostic = error.to_string();
     assert!(
@@ -10882,24 +10884,20 @@ fn adoption_reconciliation_stale_poison_requires_reviewed_release() {
         "{diagnostic}"
     );
     assert!(diagnostic.contains("missing does not prove obsolete"));
-    let child = moved.join("child");
-    fs::create_dir(&child).unwrap();
-    assert!(
-        store
-            .adopt_external_target(&child, std::slice::from_ref(&root))
-            .is_err()
-    );
+    let unrelated_adoption = store
+        .adopt_external_target(&unrelated, std::slice::from_ref(&root))
+        .unwrap();
     target_release(
         &config,
         std::path::Path::new(&adoption.id.to_string()),
         false,
     )
     .unwrap();
-    assert!(Store::read_adoptions(&(&config).into()).unwrap().is_empty());
+    assert_eq!(
+        Store::read_adoptions(&(&config).into()).unwrap(),
+        vec![unrelated_adoption]
+    );
     assert_eq!(fs::read(moved.join("keep")).unwrap(), b"payload");
-    store
-        .adopt_external_target(&unrelated, std::slice::from_ref(&root))
-        .unwrap();
     store
         .adopt_external_target(&moved, std::slice::from_ref(&root))
         .unwrap();

@@ -5156,6 +5156,46 @@ mod external_target_inventory {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn external_target_adoption_skips_stale_records_that_cannot_overlap() {
+        let _serial = serialize_inventory_tests();
+        let f = Fixture::new();
+        let roots = [f.allowed.clone()];
+        let stale = f.store.adopt_external_target(&f.backing, &roots).unwrap();
+        fs::remove_dir(&f.backing).unwrap();
+        let fresh = f.allowed.join("fresh");
+        fs::create_dir(&fresh).unwrap();
+        let adopted = f.store.adopt_external_target(&fresh, &roots).unwrap();
+        assert_eq!(f.store.list_adoptions().unwrap(), vec![stale, adopted]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_target_adoption_rejects_stale_records_renamed_into_overlap() {
+        let _serial = serialize_inventory_tests();
+        let f = Fixture::new();
+        let roots = [f.allowed.clone()];
+        let stale = f.store.adopt_external_target(&f.backing, &roots).unwrap();
+        let renamed = f.allowed.join("renamed");
+        fs::rename(&f.backing, &renamed).unwrap();
+        let inside = renamed.join("inside");
+        fs::create_dir(&inside).unwrap();
+        let outer = f.allowed.join("outer");
+        fs::create_dir_all(outer.join("deep")).unwrap();
+        let rejected = |candidate: &Path| {
+            matches!(
+                f.store.adopt_external_target(candidate, &roots),
+                Err(ExternalTargetAdoptionError::StaleAdoption { id, .. }) if id == stale.id
+            )
+        };
+        assert!(rejected(&renamed));
+        assert!(rejected(&inside));
+        fs::rename(&renamed, outer.join("deep").join("renamed")).unwrap();
+        assert!(rejected(&outer));
+        assert_eq!(f.store.list_adoptions().unwrap(), vec![stale]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn external_target_adoption_validates_roots_and_releases_by_identity() {
         let _serial = serialize_inventory_tests();
         let f = Fixture::new();

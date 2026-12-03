@@ -3238,6 +3238,73 @@ impl AdoptionBacking {
     }
 }
 
+/// Find an adoption that no longer verifies at its recorded path but may still
+/// be the backing, one of its ancestors or a directory below it.
+///
+/// A renamed directory keeps its consent, so such a record blocks a new
+/// adoption only while it may overlap it. A directory that cannot be inspected
+/// counts as a match.
+#[cfg(target_os = "linux")]
+fn unlocated_adoption_overlap<'a>(
+    backing: &AdoptionBacking,
+    unlocated: &'a [ExternalTargetAdoption],
+) -> Option<&'a ExternalTargetAdoption> {
+    use std::io::ErrorKind::NotFound;
+
+    let first = unlocated.first()?;
+    let carried = |file: &fs::File| {
+        unlocated
+            .iter()
+            .find(|adoption| adoption_matches_file(adoption, file).unwrap_or(true))
+    };
+    if let Some(adoption) = carried(&backing.file) {
+        return Some(adoption);
+    }
+    for ancestor in backing.path.ancestors().skip(1) {
+        let Some(file) = open_inventory_directory(ancestor, false) else {
+            return Some(first);
+        };
+        if let Some(adoption) = carried(&file) {
+            return Some(adoption);
+        }
+    }
+    let mut pending = vec![backing.path.clone()];
+    while let Some(directory) = pending.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == NotFound => continue,
+            Err(_) => return Some(first),
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return Some(first);
+            };
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == NotFound => continue,
+                Err(_) => return Some(first),
+            }
+            let path = entry.path();
+            match open_inventory_directory(&path, false) {
+                Some(file) => {
+                    if let Some(adoption) = carried(&file) {
+                        return Some(adoption);
+                    }
+                }
+                None if fs::symlink_metadata(&path)
+                    .is_err_and(|error| error.kind() == NotFound) =>
+                {
+                    continue;
+                }
+                None => return Some(first),
+            }
+            pending.push(path);
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "linux")]
 struct AdoptionRoot {
     input: PathBuf,
@@ -6303,6 +6370,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             )?;
             let adoptions = inventory_adoptions(&transaction)?;
             let mut pinned = Vec::new();
+            let mut unlocated = Vec::new();
             for adoption in adoptions {
                 let overlaps = backing.path.starts_with(&adoption.backing_path)
                     || adoption.backing_path.starts_with(&backing.path);
@@ -6319,17 +6387,21 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                     }
                     continue;
                 }
-                let stale = || ExternalTargetAdoptionError::StaleAdoption {
-                    id: adoption.id,
-                    path: adoption.backing_path.clone(),
+                let located =
+                    open_inventory_directory(&adoption.backing_path, false).filter(|file| {
+                        inventory_directory_matches(&adoption.backing_path, file)
+                            && adoption_matches_file(&adoption, file).unwrap_or(false)
+                    });
+                let Some(file) = located else {
+                    if overlaps {
+                        return Err(ExternalTargetAdoptionError::StaleAdoption {
+                            id: adoption.id,
+                            path: adoption.backing_path,
+                        });
+                    }
+                    unlocated.push(adoption);
+                    continue;
                 };
-                let file =
-                    open_inventory_directory(&adoption.backing_path, false).ok_or_else(stale)?;
-                if !inventory_directory_matches(&adoption.backing_path, &file)
-                    || !adoption_matches_file(&adoption, &file).unwrap_or(false)
-                {
-                    return Err(stale());
-                }
                 if overlaps {
                     return Err(ExternalTargetAdoptionError::Overlap {
                         path: backing.path.clone(),
@@ -6351,6 +6423,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                     }
                 }
                 pinned.push((adoption, file));
+            }
+            let unlocated_overlap = || {
+                unlocated_adoption_overlap(&backing, &unlocated).map(|adoption| {
+                    ExternalTargetAdoptionError::StaleAdoption {
+                        id: adoption.id,
+                        path: adoption.backing_path.clone(),
+                    }
+                })
+            };
+            if let Some(error) = unlocated_overlap() {
+                return Err(error);
             }
             if !backing.unchanged() || !root.unchanged() || !expected_matches()? {
                 return Err(ExternalTargetAdoptionError::Changed {
@@ -6392,6 +6475,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                         path: existing.backing_path.clone(),
                     });
                 }
+            }
+            if let Some(error) = unlocated_overlap() {
+                return Err(error);
             }
             db.revalidate()?;
             transaction.commit()?;

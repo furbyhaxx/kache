@@ -226,6 +226,7 @@ struct Fixture {
     workspace: PathBuf,
     home: PathBuf,
     cache: PathBuf,
+    targets: PathBuf,
 }
 
 fn fixture() -> Fixture {
@@ -237,21 +238,20 @@ fn fixture_from(write: fn(&Path)) -> Fixture {
     let workspace = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();
     let cache = TempDir::new().unwrap();
+    let targets = TempDir::new().unwrap();
     write(workspace.path());
     std::fs::create_dir_all(home.path().join(".cargo")).unwrap();
     Fixture {
         workspace: workspace.path().to_path_buf(),
         home: home.path().to_path_buf(),
         cache: cache.path().to_path_buf(),
-        _dirs: vec![workspace, home, cache],
+        targets: targets.path().to_path_buf(),
+        _dirs: vec![workspace, home, cache, targets],
     }
 }
 
 fn target(fixture: &Fixture, name: &str) -> PathBuf {
-    let dir = fixture.cache.parent().unwrap().join(format!(
-        "kache-target-{}-{name}",
-        fixture.cache.file_name().unwrap().to_string_lossy()
-    ));
+    let dir = fixture.targets.join(name);
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -834,11 +834,13 @@ fn links_metadata_reaches_dependent_build_scripts_whatever_its_spelling() {
         let _ = filetime::set_file_mtime(&entry, old);
     }
     std::fs::create_dir_all(home.path().join(".cargo")).unwrap();
+    let targets = TempDir::new().unwrap();
     let fx = Fixture {
         workspace: root.to_path_buf(),
         home: home.path().to_path_buf(),
         cache: cache.path().to_path_buf(),
-        _dirs: vec![workspace, home, cache],
+        targets: targets.path().to_path_buf(),
+        _dirs: vec![workspace, home, cache, targets],
     };
 
     for (name, expected) in [("cold", "miss"), ("warm", "local_hit")] {

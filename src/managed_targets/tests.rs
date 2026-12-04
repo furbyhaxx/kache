@@ -724,3 +724,86 @@ fn positively_removed_consumer_does_not_block_fresh_empty_namespace_while_live_a
             .contains("unregistered")
     );
 }
+
+#[test]
+fn removed_slash_branch_prefix_container_allows_sibling_but_blocks_removed_exact_branch() {
+    let mut f = Fixture::new();
+    let mount = tempfile::tempdir_in(f.root.path().parent().unwrap()).unwrap();
+    f.policy.mount = mount.path().to_path_buf();
+    f.policy.repository_roots = vec![f.root.path().to_path_buf()];
+    f.init();
+    let old_slash = f.ready();
+    fs::create_dir_all(&old_slash.backing).unwrap();
+
+    // Remove the only `feat/*` worktree, leaving `owner/repo/feat/app` (and its parent `feat/`) on disk.
+    fs::remove_dir_all(f.repo()).unwrap();
+
+    // Provisioning a new sibling branch `feat/next` must succeed even with zero live `feat/*` consumers.
+    let sibling = f.root.path().join("sibling");
+    fs::create_dir_all(sibling.join("src")).unwrap();
+    fs::write(
+        sibling.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(sibling.join("src/lib.rs"), "").unwrap();
+    for args in [
+        vec!["init", "-b", "feat/next"],
+        vec![
+            "remote",
+            "add",
+            "origin",
+            "https://example.org/owner/repo.git",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .env_clear()
+                .envs(&f.env)
+                .current_dir(&sibling)
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(&args)
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "{args:?}"
+        );
+    }
+
+    let plan_sibling = |consumers: &[Consumer]| {
+        plan(
+            &f.policy,
+            &sibling,
+            Path::new(env!("CARGO")),
+            &f.root.path().join("cargo-home"),
+            &f.env,
+            Operation::Provision,
+            consumers,
+        )
+    };
+
+    assert!(matches!(
+        plan_sibling(std::slice::from_ref(&old_slash.consumer)).unwrap(),
+        Decision::Ready(_)
+    ));
+
+    // An unregistered `feat/` dir with no consumer under it is still rejected.
+    assert!(
+        plan_sibling(&[])
+            .unwrap_err()
+            .to_string()
+            .contains("unregistered backing namespace")
+    );
+
+    // A removed consumer whose namespace was literally `owner/repo/feat` (not a strict child)
+    // means `feat/` held an older branch's build payload, so `feat/next` must still be rejected.
+    let mut exact_prefix = old_slash.consumer.clone();
+    exact_prefix.namespace = std::path::PathBuf::from("owner/repo/feat");
+    assert!(
+        plan_sibling(&[exact_prefix])
+            .unwrap_err()
+            .to_string()
+            .contains("unregistered backing namespace")
+    );
+}

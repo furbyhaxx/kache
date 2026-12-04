@@ -734,11 +734,18 @@ pub(crate) fn plan_with_intents(
                     let rel = parent.strip_prefix(policy.target_root()).unwrap();
                     let known_consumer =
                         active_related.iter().any(|c| c.namespace.starts_with(rel));
+                    // A branch prefix dir created by kache for now-removed slash branches
+                    // is a namespace container, not an older branch's build payload.
+                    let known_prefix_container = rel != consumer.namespace
+                        && !consumers.iter().any(|c| c.namespace == rel)
+                        && consumers
+                            .iter()
+                            .any(|c| c.namespace.starts_with(rel) && c.namespace != rel);
                     let known_intent = intents
                         .iter()
                         .any(|i| i.consumer.namespace.starts_with(rel));
                     ensure!(
-                        known_consumer || known_intent || self_linked,
+                        known_consumer || known_prefix_container || known_intent || self_linked,
                         "unregistered backing namespace"
                     );
                 }

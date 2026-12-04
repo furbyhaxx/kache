@@ -303,14 +303,20 @@ fn cargo_locks_held_readonly(dir: &Path, depth: usize) -> bool {
     false
 }
 
-fn verify_adoption_from_config(
-    config: &Config,
+fn verify_adoption_in<'a>(
+    adoptions: &'a [ExternalTargetAdoption],
     file: &File,
-) -> anyhow::Result<Option<ExternalTargetAdoption>> {
-    let store_config: kache_store::config::Config = config.into();
-    let adoptions = Store::read_adoptions(&store_config)?;
+) -> anyhow::Result<Option<&'a ExternalTargetAdoption>> {
+    let meta = file.metadata()?;
+    if !meta.is_dir() {
+        return Ok(None);
+    }
+    let ino = meta.ino();
     let mut found = None;
     for adoption in adoptions {
+        if adoption.identity.inode != ino {
+            continue;
+        }
         if adoption.matches_file(file)? {
             ensure!(
                 found.is_none(),
@@ -320,6 +326,15 @@ fn verify_adoption_from_config(
         }
     }
     Ok(found)
+}
+
+fn verify_adoption_from_config(
+    config: &Config,
+    file: &File,
+) -> anyhow::Result<Option<ExternalTargetAdoption>> {
+    let store_config: kache_store::config::Config = config.into();
+    let adoptions = Store::read_adoptions(&store_config)?;
+    Ok(verify_adoption_in(&adoptions, file)?.cloned())
 }
 
 fn validate_backing_config(backing: &Backing, config: &Config) -> anyhow::Result<i64> {
@@ -346,18 +361,22 @@ fn validate_backing_config(backing: &Backing, config: &Config) -> anyhow::Result
     Ok(adoption.id)
 }
 
-fn matching_backing_config(config: &Config, path: &Path, adoption_id: i64) -> Option<Backing> {
+fn matching_backing(
+    adoptions: &[ExternalTargetAdoption],
+    path: &Path,
+    adoption_id: i64,
+) -> Option<Backing> {
     let backing = Backing::open(path).ok()?;
-    let verified = verify_adoption_from_config(config, &backing.file).ok()??;
+    let verified = verify_adoption_in(adoptions, &backing.file).ok()??;
     (verified.id == adoption_id).then_some(backing)
 }
 
 fn resolve_adoption_backing(
-    config: &Config,
+    adoptions: &[ExternalTargetAdoption],
     adoption: &ExternalTargetAdoption,
     observations: &[ExternalTargetObservation],
 ) -> Option<Backing> {
-    if let Some(backing) = matching_backing_config(config, &adoption.backing_path, adoption.id) {
+    if let Some(backing) = matching_backing(adoptions, &adoption.backing_path, adoption.id) {
         return Some(backing);
     }
     let candidates = observations
@@ -372,7 +391,7 @@ fn resolve_adoption_backing(
     for observation in candidates {
         let path = &observation.snapshot.backing_path;
         if seen.insert(path.clone())
-            && let Some(backing) = matching_backing_config(config, path, adoption.id)
+            && let Some(backing) = matching_backing(adoptions, path, adoption.id)
         {
             return Some(backing);
         }
@@ -887,8 +906,8 @@ pub(super) fn pressure_observe_at(
 
     let mut seen_inodes = HashSet::new();
     let mut observed = 0usize;
-    for adoption in adoptions {
-        let Some(backing) = resolve_adoption_backing(config, &adoption, &observations) else {
+    for adoption in &adoptions {
+        let Some(backing) = resolve_adoption_backing(&adoptions, adoption, &observations) else {
             continue;
         };
         let Ok(backing_meta) = backing.file.metadata() else {
@@ -919,7 +938,7 @@ pub(super) fn pressure_observe_at(
         }
         if resolve_generation(
             &gen_dir,
-            &adoption,
+            adoption,
             backing_meta.ino(),
             &inspection,
             now_secs,
@@ -975,8 +994,8 @@ pub(super) fn pressure_candidates_at(
     let mut seen_inodes = HashSet::new();
     let mut candidates = Vec::new();
 
-    for adoption in adoptions {
-        let Some(backing) = resolve_adoption_backing(config, &adoption, &observations) else {
+    for adoption in &adoptions {
+        let Some(backing) = resolve_adoption_backing(&adoptions, adoption, &observations) else {
             if adoption.backing_path != mount_canon
                 && adoption.backing_path.starts_with(&mount_canon)
             {
@@ -984,7 +1003,7 @@ pub(super) fn pressure_candidates_at(
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                     _ => {
                         let token = candidate_token(
-                            &adoption,
+                            adoption,
                             adoption.identity.device,
                             adoption.identity.inode,
                             mount_dev,
@@ -993,7 +1012,7 @@ pub(super) fn pressure_candidates_at(
                         );
                         candidates.push(PressureCandidate {
                             token,
-                            path: adoption.backing_path,
+                            path: adoption.backing_path.clone(),
                             estimated_bytes: 0,
                             generation_age_secs: 0,
                             last_use_secs: 0,
@@ -1015,7 +1034,7 @@ pub(super) fn pressure_candidates_at(
             Err(error) => {
                 if backing.path != mount_canon && backing.path.starts_with(&mount_canon) {
                     let token = candidate_token(
-                        &adoption,
+                        adoption,
                         adoption.identity.device,
                         adoption.identity.inode,
                         mount_dev,
@@ -1049,7 +1068,7 @@ pub(super) fn pressure_candidates_at(
 
         let managed_meta = managed.backings.get(&backing.path);
         let orphaned = managed_meta.map_or_else(
-            || is_orphaned_from_observations(&backing, &adoption, &observations),
+            || is_orphaned_from_observations(&backing, adoption, &observations),
             |m| m.orphaned,
         );
 
@@ -1057,7 +1076,7 @@ pub(super) fn pressure_candidates_at(
             Ok(inspection) => inspection,
             Err(error) => {
                 let token = candidate_token(
-                    &adoption,
+                    adoption,
                     backing_meta.dev(),
                     backing_meta.ino(),
                     mount_dev,
@@ -1100,7 +1119,7 @@ pub(super) fn pressure_candidates_at(
 
         let resolved = resolve_generation(
             &gen_dir,
-            &adoption,
+            adoption,
             backing_meta.ino(),
             &inspection,
             now_secs,
@@ -1118,7 +1137,7 @@ pub(super) fn pressure_candidates_at(
                     "interrupted quarantine pending recovery".to_owned()
                 };
                 let token = candidate_token(
-                    &adoption,
+                    adoption,
                     backing_meta.dev(),
                     backing_meta.ino(),
                     mount_dev,
@@ -1193,7 +1212,7 @@ pub(super) fn pressure_candidates_at(
         };
         let estimated_bytes = crate::cli::target_reclaimable_bytes(&backing.path);
         let token = candidate_token(
-            &adoption,
+            adoption,
             backing_meta.dev(),
             backing_meta.ino(),
             mount_dev,
@@ -1274,8 +1293,8 @@ pub(super) fn pressure_apply_at(
     let managed = load_managed_context(&mount_canon, mount_dev, now_secs, true);
     let gen_dir = generation_dir_for(config, &managed);
 
-    for adoption in adoptions {
-        let Some(backing) = resolve_adoption_backing(config, &adoption, &observations) else {
+    for adoption in &adoptions {
+        let Some(backing) = resolve_adoption_backing(&adoptions, adoption, &observations) else {
             continue;
         };
         let Ok(backing_meta) = backing.file.metadata() else {
@@ -1292,7 +1311,7 @@ pub(super) fn pressure_apply_at(
         };
         let Some(generation) = resolve_generation(
             &gen_dir,
-            &adoption,
+            adoption,
             backing_meta.ino(),
             &inspection,
             now_secs,
@@ -1302,7 +1321,7 @@ pub(super) fn pressure_apply_at(
             continue;
         };
         let expected_token = candidate_token(
-            &adoption,
+            adoption,
             backing_meta.dev(),
             backing_meta.ino(),
             mount_dev,
@@ -1315,7 +1334,7 @@ pub(super) fn pressure_apply_at(
 
         let managed_meta = managed.backings.get(&backing.path);
         let orphaned = managed_meta.map_or_else(
-            || is_orphaned_from_observations(&backing, &adoption, &observations),
+            || is_orphaned_from_observations(&backing, adoption, &observations),
             |m| m.orphaned,
         );
         if !orphaned && Duration::from_secs(generation.generation_age_secs) < min_age {
@@ -1327,7 +1346,7 @@ pub(super) fn pressure_apply_at(
             config,
             &gen_dir,
             &backing,
-            &adoption,
+            adoption,
             backing_meta.ino(),
             generation.generation_id,
             lease_scope,

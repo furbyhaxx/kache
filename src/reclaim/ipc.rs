@@ -344,6 +344,7 @@ struct Server {
     sessions: Mutex<HashMap<(u32, String), Session>>,
     completed: std::sync::atomic::AtomicU64,
     cycle: Mutex<Option<Completed>>,
+    targets_scan: Mutex<()>,
 }
 
 struct Completed {
@@ -385,6 +386,13 @@ impl Server {
                 observe,
                 ignore_age,
             } if trusted_owner => {
+                let _scan = match self.targets_scan.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        bail!("target inventory scan already in progress");
+                    }
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                };
                 let storage = storage()?;
                 crate::managed_targets::unix::verify_mount(&storage)?;
                 let min_age = if ignore_age {
@@ -642,6 +650,7 @@ pub(super) fn spawn(
         sessions: Mutex::default(),
         completed: Default::default(),
         cycle: Mutex::default(),
+        targets_scan: Mutex::default(),
     });
     let is_coordinator = coordinator == own;
     let requests = Arc::new(Semaphore::new(16));
@@ -742,6 +751,7 @@ mod tests {
             sessions: Mutex::default(),
             completed: Default::default(),
             cycle: Mutex::default(),
+            targets_scan: Mutex::default(),
         };
         assert!(state.handle(1001, Request::Wake).is_ok());
         assert!(!state.admits(1002));
@@ -772,5 +782,37 @@ mod tests {
             )
             .unwrap_err();
         assert!(denied.to_string().contains("not authorized"));
+    }
+
+    #[test]
+    fn concurrent_target_inventory_scan_is_rejected_without_stacking() {
+        static POLICY: std::sync::LazyLock<Policy> = std::sync::LazyLock::new(Policy::default);
+        let state = Server {
+            config: crate::test_support::test_config(PathBuf::from("/unused")),
+            policy: &POLICY,
+            coordinator: 0,
+            own: 1001,
+            participants: vec![],
+            wake: Notify::new(),
+            pending: Default::default(),
+            sessions: Mutex::default(),
+            completed: Default::default(),
+            cycle: Mutex::default(),
+            targets_scan: Mutex::default(),
+        };
+        let _held = state.targets_scan.lock().unwrap();
+        let busy = state
+            .handle(
+                0,
+                Request::Targets {
+                    observe: true,
+                    ignore_age: false,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            busy.to_string().contains("already in progress"),
+            "expected busy error, got: {busy:#}"
+        );
     }
 }

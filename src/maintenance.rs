@@ -23,6 +23,10 @@ pub(crate) const QUIET_AFTER: Duration = Duration::from_secs(60);
 /// CI job still gets one.
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(60);
 const CHECK_INTERVAL: Duration = Duration::from_secs(300);
+/// Minimum interval between periodic index housekeeping sweeps (file hashes,
+/// input predictions, stale key locks). Keeps `index.db` bounded even when
+/// blob GC is backed off or the store is under its size cap.
+pub(crate) const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
 /// Monotonic record of the last wrapper request the daemon accepted.
 #[derive(Debug)]
@@ -109,15 +113,17 @@ pub(crate) fn run(config: &Config, trigger: Trigger<'_>) {
     let managed_reclaim = false;
     let shared = config.automatic_maintenance_allowed().then(|| {
         let heal = crate::blob_heal::run(config, trigger);
+        let housekeeping = run_periodic_housekeeping(config, trigger);
         let compact = crate::index_compact::run(config, trigger);
         let discovered = crate::worktree_discovery::run(config, trigger);
         let cleaned = !managed_reclaim && crate::target_cleanup::run(config, trigger);
-        (heal, compact, discovered, cleaned)
+        (heal, housekeeping, compact, discovered, cleaned)
     });
     #[cfg(unix)]
     crate::managed_targets::reconcile::periodic_tick();
     let reaped = !managed_reclaim && crate::external_reaper::run(config, trigger);
-    if let Some((heal, compact, discovered, cleaned)) = shared
+    if let Some((heal, housekeeping, compact, discovered, cleaned)) = shared
+        && !housekeeping
         && gap_still_free(
             heal.as_ref(),
             compact.as_ref(),
@@ -127,6 +133,84 @@ pub(crate) fn run(config: &Config, trigger: Trigger<'_>) {
     {
         crate::target_dedup::idle_slice(config, trigger);
     }
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct HousekeepingRecord {
+    last_run: u64,
+}
+
+fn housekeeping_state_path(cache_dir: &std::path::Path) -> std::path::PathBuf {
+    cache_dir.join("housekeeping-last-run.json")
+}
+
+fn housekeeping_due(cache_dir: &std::path::Path, now: u64) -> bool {
+    let Ok(bytes) = std::fs::read(housekeeping_state_path(cache_dir)) else {
+        return true;
+    };
+    let Ok(record) = serde_json::from_slice::<HousekeepingRecord>(&bytes) else {
+        return true;
+    };
+    record.last_run > now || now.saturating_sub(record.last_run) >= HOUSEKEEPING_INTERVAL.as_secs()
+}
+
+fn record_housekeeping_run(cache_dir: &std::path::Path, now: u64) {
+    if let Ok(json) = serde_json::to_vec(&HousekeepingRecord { last_run: now })
+        && let Err(error) =
+            crate::atomic::atomic_replace(&housekeeping_state_path(cache_dir), &json)
+    {
+        tracing::debug!("maintenance: could not record housekeeping time: {error:#}");
+    }
+}
+
+/// Periodic sweep of per-key index tables (`file_hashes`, `input_predictions`)
+/// and stale key locks. Runs only on quiet periodic ticks at most once per
+/// [`HOUSEKEEPING_INTERVAL`], before [`crate::index_compact`] so freed pages
+/// can be vacuumed right away. Returns `true` when it pruned anything.
+fn run_periodic_housekeeping(config: &Config, trigger: Trigger<'_>) -> bool {
+    if !matches!(trigger, Trigger::Periodic(_)) {
+        return false;
+    }
+    let cache_dir = &config.cache_dir;
+    let now = unix_now_secs();
+    if !housekeeping_due(cache_dir, now) {
+        return false;
+    }
+    if !is_quiet(
+        crate::scheduler::permits_in_use(cache_dir),
+        trigger.idle_for(),
+    ) {
+        return false;
+    }
+    let store = match crate::store::Store::open(config) {
+        Ok(store) => store,
+        Err(error) => {
+            tracing::warn!("maintenance: could not open store for housekeeping: {error:#}");
+            return false;
+        }
+    };
+    let Some(_gc_lock) = store.try_gc_lock().ok().flatten() else {
+        return false;
+    };
+    if !is_quiet(
+        crate::scheduler::permits_in_use(cache_dir),
+        trigger.idle_for(),
+    ) {
+        return false;
+    }
+    let stats = store.sweep_housekeeping();
+    record_housekeeping_run(cache_dir, now);
+    let pruned =
+        stats.file_hashes_pruned > 0 || stats.predictions_pruned > 0 || stats.key_locks_removed > 0;
+    if pruned {
+        tracing::info!(
+            file_hashes_pruned = stats.file_hashes_pruned,
+            predictions_pruned = stats.predictions_pruned,
+            key_locks_removed = stats.key_locks_removed,
+            "periodic index housekeeping pruned stale rows"
+        );
+    }
+    pruned
 }
 
 /// The clone slice waits for a check that did not already rewrite the index,
@@ -387,5 +471,60 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn periodic_housekeeping_prunes_once_per_interval_when_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::test_config(dir.path().to_path_buf());
+        let store = crate::store::Store::open(&config).unwrap();
+        store
+            .file_hash_cache()
+            .db()
+            .execute(
+                "INSERT INTO file_hashes (path, size, mtime_ns, hash, updated_at)
+                 VALUES ('/stale', 1, 1, 'h', '2000-01-01 00:00:00')",
+                [],
+            )
+            .unwrap();
+
+        // Shutdown trigger and busy periodic trigger both skip.
+        assert!(!run_periodic_housekeeping(&config, Trigger::Shutdown));
+        let fresh = RequestClock::new();
+        assert!(!run_periodic_housekeeping(
+            &config,
+            Trigger::Periodic(&fresh)
+        ));
+
+        // Quiet periodic trigger runs once and records its timestamp.
+        let idle = RequestClock::idle();
+        assert!(run_periodic_housekeeping(&config, Trigger::Periodic(&idle)));
+        let count: i64 = store
+            .file_hash_cache()
+            .db()
+            .query_row("SELECT COUNT(*) FROM file_hashes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // A second quiet tick inside HOUSEKEEPING_INTERVAL does not run again.
+        store
+            .file_hash_cache()
+            .db()
+            .execute(
+                "INSERT INTO file_hashes (path, size, mtime_ns, hash, updated_at)
+                 VALUES ('/stale-2', 1, 1, 'h', '2000-01-01 00:00:00')",
+                [],
+            )
+            .unwrap();
+        assert!(!run_periodic_housekeeping(
+            &config,
+            Trigger::Periodic(&idle)
+        ));
+        let count: i64 = store
+            .file_hash_cache()
+            .db()
+            .query_row("SELECT COUNT(*) FROM file_hashes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

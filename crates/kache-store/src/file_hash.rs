@@ -416,18 +416,20 @@ impl<'db> FileHashCache<'db> {
     }
 
     /// Delete predictions no build has read or recorded for
-    /// [`INPUT_PREDICTION_RETENTION_SECS`]. Run from the GC sweep and
-    /// `doctor --repair`. Freed pages go to the freelist; index compaction
-    /// returns them to disk.
+    /// [`INPUT_PREDICTION_RETENTION_SECS`], then trim the oldest remaining rows
+    /// above [`INPUT_PREDICTION_MAX_ROWS`]. Run from periodic maintenance, the
+    /// GC sweep, and `doctor --repair`. Freed pages go to the freelist; index
+    /// compaction returns them to disk.
     pub fn prune_input_predictions(&self) -> rusqlite::Result<usize> {
         self.prune_input_predictions_at(unix_now())
     }
 
-    /// Delete file hash rows not written for [`FILE_HASH_RETENTION_SECS`].
-    /// Run from the GC sweep and `doctor --repair`, like
+    /// Delete file hash rows not written for [`FILE_HASH_RETENTION_SECS`], then
+    /// trim the oldest remaining rows above [`FILE_HASH_MAX_ROWS`]. Run from
+    /// periodic maintenance, the GC sweep, and `doctor --repair`, like
     /// [`Self::prune_input_predictions`]. A lookup never refreshes a row, so
-    /// that the hit path stays read-only; the price is one re-hash a month
-    /// for a file read that whole time without changing.
+    /// that the hit path stays read-only; the price is one re-hash per
+    /// retention window for a file read that whole time without changing.
     pub fn prune_file_hashes(&self) -> rusqlite::Result<usize> {
         self.prune_file_hashes_at(unix_now())
     }
@@ -465,29 +467,71 @@ impl<'db> FileHashCache<'db> {
     }
 
     fn prune_file_hashes_at(&self, now: i64) -> rusqlite::Result<usize> {
+        self.prune_file_hashes_at_cap(now, FILE_HASH_MAX_ROWS)
+    }
+
+    fn prune_file_hashes_at_cap(&self, now: i64, max_rows: usize) -> rusqlite::Result<usize> {
         // Built here, not when a wrapper opens the index, for the reason
         // given in `prune_input_predictions_at`.
         self.db().execute_batch(
             "CREATE INDEX IF NOT EXISTS file_hashes_updated_at
              ON file_hashes(updated_at)",
         )?;
-        self.db().execute(
+        let expired = self.db().execute(
             "DELETE FROM file_hashes WHERE updated_at < datetime(?1, 'unixepoch')",
             params![now.saturating_sub(FILE_HASH_RETENTION_SECS)],
-        )
+        )?;
+        let remaining: i64 =
+            self.db()
+                .query_row("SELECT COUNT(*) FROM file_hashes", [], |row| row.get(0))?;
+        let excess = (remaining.max(0) as usize).saturating_sub(max_rows);
+        let trimmed = if excess > 0 {
+            self.db().execute(
+                "DELETE FROM file_hashes
+                 WHERE path IN (
+                     SELECT path FROM file_hashes ORDER BY updated_at ASC, path ASC LIMIT ?1
+                 )",
+                params![excess as i64],
+            )?
+        } else {
+            0
+        };
+        Ok(expired + trimmed)
     }
 
     fn prune_input_predictions_at(&self, now: i64) -> rusqlite::Result<usize> {
+        self.prune_input_predictions_at_cap(now, INPUT_PREDICTION_MAX_ROWS)
+    }
+
+    fn prune_input_predictions_at_cap(&self, now: i64, max_rows: usize) -> rusqlite::Result<usize> {
         // Built here, not when a wrapper upgrades the table: indexing a large
         // table takes the write lock for seconds, and this runs off the build.
         self.db().execute_batch(
             "CREATE INDEX IF NOT EXISTS input_predictions_last_used
              ON input_predictions(last_used)",
         )?;
-        self.db().execute(
+        let expired = self.db().execute(
             "DELETE FROM input_predictions WHERE last_used < ?1",
             params![prediction_prune_cutoff(now)],
-        )
+        )?;
+        let remaining: i64 =
+            self.db()
+                .query_row("SELECT COUNT(*) FROM input_predictions", [], |row| {
+                    row.get(0)
+                })?;
+        let excess = (remaining.max(0) as usize).saturating_sub(max_rows);
+        let trimmed = if excess > 0 {
+            self.db().execute(
+                "DELETE FROM input_predictions
+                 WHERE rowid IN (
+                     SELECT rowid FROM input_predictions ORDER BY last_used ASC, rowid ASC LIMIT ?1
+                 )",
+                params![excess as i64],
+            )?
+        } else {
+            0
+        };
+        Ok(expired + trimmed)
     }
 }
 
@@ -496,16 +540,21 @@ impl<'db> FileHashCache<'db> {
 /// re-read of that file, at most once per retention window. Without a bound
 /// the table kept every path any build ever hashed, so worktrees and
 /// checkouts deleted long ago stayed in it for good (kunobi-ninja/kache#1206).
-pub const FILE_HASH_RETENTION_SECS: i64 = 30 * 86_400;
+pub const FILE_HASH_RETENTION_SECS: i64 = 7 * 86_400;
+
+/// Hard upper bound on `file_hashes` rows after pruning. Caps `index.db`
+/// growth on hosts with heavy short-lived worktree churn within the retention
+/// window (~200 MiB including its secondary index).
+pub const FILE_HASH_MAX_ROWS: usize = 500_000;
 
 /// A prediction hit refreshes `last_used` only when the stamp is this old.
 pub const INPUT_PREDICTION_TOUCH_INTERVAL_SECS: i64 = 86_400;
 
-/// How long an unused prediction is kept. The same window as the C/C++
-/// preprocess memos: long enough for a branch left alone for a few weeks,
-/// short enough that identities no build produces any more stop piling up.
-pub const INPUT_PREDICTION_RETENTION_SECS: i64 = 30 * 86_400;
+/// How long an unused prediction is kept.
+pub const INPUT_PREDICTION_RETENTION_SECS: i64 = 7 * 86_400;
 
+/// Hard upper bound on `input_predictions` rows after pruning (~200 MiB).
+pub const INPUT_PREDICTION_MAX_ROWS: usize = 100_000;
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -942,8 +991,9 @@ mod tests {
     }
 
     #[test]
-    fn the_file_hash_window_is_thirty_days() {
-        assert_eq!(FILE_HASH_RETENTION_SECS, 2_592_000);
+    fn the_file_hash_window_and_cap_are_pinned() {
+        assert_eq!(FILE_HASH_RETENTION_SECS, 604_800);
+        assert_eq!(FILE_HASH_MAX_ROWS, 500_000);
     }
 
     #[test]
@@ -985,6 +1035,37 @@ mod tests {
             2,
             "real clock: both are years old"
         );
+    }
+
+    #[test]
+    fn file_hash_prune_enforces_row_cap_evicting_oldest_first() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_file_hash_cache_schema(&db).unwrap();
+        let cache = FileHashCache::Borrowed(&db);
+        let now = 1_700_000_000_i64;
+        for (path, age) in [
+            ("/oldest", 400),
+            ("/older", 300),
+            ("/newer", 200),
+            ("/newest", 100),
+        ] {
+            db.execute(
+                "INSERT INTO file_hashes (path, size, mtime_ns, hash, updated_at)
+                 VALUES (?1, 1, 1, 'h', datetime(?2, 'unixepoch'))",
+                rusqlite::params![path, now - age],
+            )
+            .unwrap();
+        }
+        assert_eq!(cache.prune_file_hashes_at_cap(now, 2).unwrap(), 2);
+        let left: Vec<String> = db
+            .prepare("SELECT path FROM file_hashes ORDER BY path")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(left, ["/newer", "/newest"]);
+        assert_eq!(cache.prune_file_hashes_at_cap(now, 2).unwrap(), 0);
     }
 
     fn stamp(path: &str, mtime_ns: i64, ctime_ns: i64) -> FileFingerprint {
@@ -1547,13 +1628,14 @@ mod tests {
     #[test]
     fn input_prediction_windows_are_pinned() {
         assert_eq!(INPUT_PREDICTION_TOUCH_INTERVAL_SECS, 86_400);
-        assert_eq!(INPUT_PREDICTION_RETENTION_SECS, 2_592_000);
+        assert_eq!(INPUT_PREDICTION_RETENTION_SECS, 604_800);
+        assert_eq!(INPUT_PREDICTION_MAX_ROWS, 100_000);
         assert!(!prediction_touch_due(1_000_000, 1_000_000 + 86_399));
         assert!(prediction_touch_due(1_000_000, 1_000_000 + 86_400));
         // A stamp ahead of the clock is never due, and never overflows.
         assert!(!prediction_touch_due(2_000_000, 1_000_000));
         assert!(!prediction_touch_due(i64::MAX, i64::MIN));
-        assert_eq!(prediction_prune_cutoff(3_000_000), 408_000);
+        assert_eq!(prediction_prune_cutoff(3_000_000), 2_395_200);
         assert_eq!(prediction_prune_cutoff(i64::MIN), i64::MIN);
     }
 
@@ -1628,8 +1710,8 @@ mod tests {
                 .put_input_prediction(identity, 1, None, "payload")
                 .unwrap();
         }
-        set_prediction_last_used(&cache, "expired", now - 2_592_001);
-        set_prediction_last_used(&cache, "boundary", now - 2_592_000);
+        set_prediction_last_used(&cache, "expired", now - 604_801);
+        set_prediction_last_used(&cache, "boundary", now - 604_800);
         set_prediction_last_used(&cache, "fresh", now);
         assert_eq!(cache.prune_input_predictions_at(now).unwrap(), 1);
         assert_eq!(cache.get_input_prediction_at("expired", now).unwrap(), None);
@@ -1657,6 +1739,40 @@ mod tests {
             )
             .unwrap();
         assert!(indexed);
+    }
+
+    #[test]
+    fn prune_input_predictions_enforces_row_cap_evicting_lru_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = FileHashCache::open(&dir.path().join("index.db")).unwrap();
+        let now = 1_900_000_000;
+        for (identity, age) in [
+            ("lru-1", 400),
+            ("lru-2", 300),
+            ("hot-1", 200),
+            ("hot-2", 100),
+        ] {
+            cache
+                .put_input_prediction(identity, 1, None, "payload")
+                .unwrap();
+            set_prediction_last_used(&cache, identity, now - age);
+        }
+        assert_eq!(cache.prune_input_predictions_at_cap(now, 2).unwrap(), 2);
+        assert_eq!(cache.get_input_prediction_at("lru-1", now).unwrap(), None);
+        assert_eq!(cache.get_input_prediction_at("lru-2", now).unwrap(), None);
+        assert!(
+            cache
+                .get_input_prediction_at("hot-1", now)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            cache
+                .get_input_prediction_at("hot-2", now)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(cache.prune_input_predictions_at_cap(now, 2).unwrap(), 0);
     }
 
     #[test]
@@ -1709,13 +1825,13 @@ mod tests {
         // They outlive a prune until a full window after the upgrade.
         assert_eq!(
             cache
-                .prune_input_predictions_at(1_700_000_000 + 2_592_000)
+                .prune_input_predictions_at(1_700_000_000 + 604_800)
                 .unwrap(),
             0
         );
         assert_eq!(
             cache
-                .prune_input_predictions_at(1_700_000_000 + 2_592_001)
+                .prune_input_predictions_at(1_700_000_000 + 604_801)
                 .unwrap(),
             2
         );

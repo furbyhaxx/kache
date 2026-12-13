@@ -1,0 +1,1 @@
+- B-0001 bug P3 — targets provision fails with an error in a directory without a Cargo workspace → .project/backlog/B-0001-provision-errors-without-cargo-workspace.md

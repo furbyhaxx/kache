@@ -666,6 +666,7 @@ mod tests {
             &cargo_home,
             &f.env,
             ProvisionOptions::default(),
+            |_| Ok(false),
             |_, _| Ok(10),
         )
         .unwrap();
@@ -677,6 +678,7 @@ mod tests {
             &cargo_home,
             &f.env,
             ProvisionOptions::default(),
+            |_| Ok(false),
             |_, _| Ok(10),
         )
         .unwrap();
@@ -756,6 +758,7 @@ mod tests {
             &cargo_home,
             &f.env,
             ProvisionOptions::default(),
+            |_| Ok(false),
             |_, _| Ok(30),
         )
         .unwrap();
@@ -838,6 +841,7 @@ mod tests {
                 dry_run: false,
                 ephemeral: true,
             },
+            |_| Ok(false),
             |_, _| Ok(20),
         )
         .unwrap();
@@ -908,6 +912,7 @@ mod tests {
             &cargo_home,
             &f.env,
             ProvisionOptions::default(),
+            |_| Ok(false),
             |_, _| Ok(40),
         )
         .unwrap();
@@ -995,6 +1000,7 @@ mod tests {
             &cargo_home,
             &f.env,
             ProvisionOptions::default(),
+            |_| Ok(false),
             |_, _| Ok(41),
         )
         .unwrap();

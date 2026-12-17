@@ -400,6 +400,7 @@ pub(crate) fn plan(
         operation,
         consumers,
         &[],
+        &|_| Ok(false),
     )
 }
 
@@ -412,6 +413,7 @@ pub(crate) fn plan_with_intents(
     operation: Operation,
     consumers: &[Consumer],
     intents: &[Plan],
+    adopted_backing: &dyn Fn(&Path) -> Result<bool>,
 ) -> Result<Decision> {
     policy.validate()?;
     if !policy.enabled {
@@ -711,11 +713,11 @@ pub(crate) fn plan_with_intents(
         ),
         "backing identity changed"
     );
+    let registered = !matching.is_empty() || matching_intent || self_linked;
+    // A branch this workspace left keeps no consumer, only the consent recorded when it was provisioned.
+    let adopted = consumer.backing_identity.is_some() && !registered && adopted_backing(&backing)?;
     ensure!(
-        consumer.backing_identity.is_none()
-            || !matching.is_empty()
-            || matching_intent
-            || self_linked,
+        consumer.backing_identity.is_none() || registered || adopted,
         "unregistered backing namespace"
     );
     // An unregistered branch prefix could hold an older branch's build payload.
@@ -745,7 +747,11 @@ pub(crate) fn plan_with_intents(
                         .iter()
                         .any(|i| i.consumer.namespace.starts_with(rel));
                     ensure!(
-                        known_consumer || known_prefix_container || known_intent || self_linked,
+                        known_consumer
+                            || known_prefix_container
+                            || known_intent
+                            || self_linked
+                            || (adopted && rel == consumer.namespace),
                         "unregistered backing namespace"
                     );
                 }

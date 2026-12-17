@@ -81,6 +81,12 @@ mod unix_cli {
             &cargo_home,
             &env,
             ProvisionOptions { dry_run, ephemeral },
+            |backing_path| {
+                let backing = Directory::open(backing_path)?;
+                Ok(Store::open(config)?
+                    .verify_adoption(backing.file())?
+                    .is_some_and(|adoption| adoption.backing_path == backing_path))
+            },
             |backing_path, backing_file| {
                 let store = Store::open(config)?;
                 let adoption = store.ensure_external_target_adopted_pinned(

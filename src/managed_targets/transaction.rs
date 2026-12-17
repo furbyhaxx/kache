@@ -87,8 +87,10 @@ pub(crate) fn open_target_root(policy: &ManagedStorage, mount_device: u64) -> Re
 
 /// Provision or recover a managed target link for the Cargo workspace at `cwd`.
 ///
-/// `adopt` is invoked only when `policy.consent` authorizes verified-idle cleanup
-/// and no adoption ID is already recorded for this consumer/backing pair.
+/// `adopted_backing` reports whether an existing backing carries recorded consent, which lets a
+/// workspace return to a branch it provisioned before. `adopt` is invoked only when
+/// `policy.consent` authorizes verified-idle cleanup and no adoption ID is already recorded for
+/// this consumer/backing pair.
 pub(crate) fn provision(
     policy: &ManagedStorage,
     registry: &Registry,
@@ -97,6 +99,7 @@ pub(crate) fn provision(
     cargo_home: &Path,
     env: &BTreeMap<OsString, OsString>,
     options: ProvisionOptions,
+    adopted_backing: impl Fn(&Path) -> Result<bool>,
     mut adopt: impl FnMut(&Path, &File) -> Result<i64>,
 ) -> Result<ProvisionReport> {
     let inventory = registry.read()?;
@@ -112,6 +115,7 @@ pub(crate) fn provision(
         Operation::Provision,
         &consumers,
         &intents,
+        &adopted_backing,
     )? {
         Decision::OptOut(reason) => return Ok(ProvisionReport::OptOut { reason }),
         Decision::Ready(plan) => *plan,
@@ -273,6 +277,7 @@ pub(crate) fn linked_plan(
         Operation::Linked,
         &[],
         &[],
+        &|_| Ok(false),
     )? {
         Decision::Ready(plan) => *plan,
         Decision::OptOut(reason) => anyhow::bail!("workspace opted out: {reason}"),
@@ -585,6 +590,7 @@ mod tests {
                 dry_run: true,
                 ephemeral: false,
             },
+            |_| Ok(false),
             |_, _| panic!("dry-run must not adopt"),
         )
         .unwrap();
@@ -600,6 +606,7 @@ mod tests {
             &cargo_home,
             &f.env,
             ProvisionOptions::default(),
+            |_| Ok(false),
             |_, _| panic!("retain consent must not adopt"),
         )
         .unwrap();
@@ -632,6 +639,7 @@ mod tests {
             &cargo_home,
             &f.env,
             ProvisionOptions::default(),
+            |_| Ok(false),
             |_, _| panic!("retain consent must not adopt"),
         )
         .unwrap();
@@ -660,6 +668,49 @@ mod tests {
                 .next()
                 .is_some()
         );
+
+        // Switching back finds the first backing without a consumer; only its recorded consent admits it.
+        f.git(&["checkout", "feat/one"]);
+        let unadopted = provision(
+            &f.policy,
+            &reg,
+            &f.repo(),
+            cargo,
+            &cargo_home,
+            &f.env,
+            ProvisionOptions::default(),
+            |_| Ok(false),
+            |_, _| panic!("retain consent must not adopt"),
+        )
+        .unwrap_err();
+        assert!(
+            unadopted
+                .to_string()
+                .contains("unregistered backing namespace")
+        );
+        let returned = provision(
+            &f.policy,
+            &reg,
+            &f.repo(),
+            cargo,
+            &cargo_home,
+            &f.env,
+            ProvisionOptions::default(),
+            |backing| Ok(backing == first_backing),
+            |_, _| panic!("retain consent must not adopt"),
+        )
+        .unwrap();
+        let ProvisionReport::Provisioned {
+            backing,
+            switched_from,
+            ..
+        } = returned
+        else {
+            panic!("{returned:?}");
+        };
+        assert_eq!(backing, first_backing);
+        assert_eq!(switched_from, Some(second_backing));
+        assert_eq!(fs::read_link(f.repo().join("target")).unwrap(), backing);
     }
 
     #[test]
@@ -681,6 +732,7 @@ mod tests {
             &cargo_home,
             &f.env,
             ProvisionOptions::default(),
+            |_| Ok(false),
             |_, _| anyhow::bail!("stale adoption #26 blocks overlap check"),
         )
         .unwrap();
@@ -700,6 +752,7 @@ mod tests {
             &cargo_home,
             &f.env,
             ProvisionOptions::default(),
+            |_| Ok(false),
             |path, _| {
                 assert_eq!(path, backing);
                 Ok(42)
@@ -741,6 +794,7 @@ mod tests {
             &cargo_home,
             &f.env,
             ProvisionOptions::default(),
+            |_| Ok(false),
             |_, _| Ok(52),
         )
         .unwrap();
@@ -824,6 +878,7 @@ mod tests {
             Operation::Provision,
             &[],
             &[],
+            &|_| Ok(false),
         )
         .unwrap() else {
             panic!();
@@ -843,6 +898,7 @@ mod tests {
             &cargo_home,
             &f.env,
             ProvisionOptions::default(),
+            |_| Ok(false),
             |_, _| panic!(),
         )
         .unwrap();

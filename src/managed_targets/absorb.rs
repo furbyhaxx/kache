@@ -261,6 +261,7 @@ fn absorb_one(
             Operation::Absorb,
             &consumers,
             &intents,
+            &|_| Ok(false),
         )? {
             Decision::OptOut(reason) => {
                 return Ok(AbsorbItemOutcome::OptOut {

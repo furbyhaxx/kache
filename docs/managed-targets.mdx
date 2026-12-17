@@ -16,6 +16,12 @@ symlinks and foreign-owned paths fail closed. Detached, unborn and non-Git works
 have deterministic fallback namespaces. Btrfs verification requires a matching UUID,
 mountpoint and subvolume; the generic backend checks the configured device.
 
+A workspace's consumer record only names its current branch. When a checkout returns
+to a branch it left, or starts a new branch under a prefix it left, the backing or
+prefix counts as registered only if store consent (an adoption of exactly that
+backing) vouches for it; a prefix that is itself adopted or recorded as a consumer
+namespace is still refused as an older payload.
+
 The registry belongs beneath resolved XDG state home (`kache/managed-targets`),
 outside the entire configured build device. This deliberately rejects even another
 subvolume on that device. Files are owner-private, bounded, atomically replaced and

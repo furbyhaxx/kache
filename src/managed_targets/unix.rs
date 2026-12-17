@@ -748,15 +748,30 @@ pub(crate) fn plan_with_intents(
                         .any(|i| i.consumer.namespace.starts_with(rel));
                     // Consent for the leaf cannot overlap consent for a prefix, so only a
                     // consumer recorded at the prefix itself marks it as an older payload.
-                    let adopted_path = adopted
-                        && (rel == consumer.namespace
-                            || !consumers.iter().any(|c| c.namespace == rel));
+                    let unclaimed_prefix =
+                        rel != consumer.namespace && !consumers.iter().any(|c| c.namespace == rel);
+                    let adopted_path = adopted && (rel == consumer.namespace || unclaimed_prefix);
+                    // Branches a workspace left keep no consumer; their consent still marks
+                    // the prefix as a container.
+                    let adopted_container = || -> Result<bool> {
+                        if !unclaimed_prefix || adopted_backing(&parent)? {
+                            return Ok(false);
+                        }
+                        for entry in fs::read_dir(&parent)? {
+                            let entry = entry?;
+                            if entry.file_type()?.is_dir() && adopted_backing(&entry.path())? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    };
                     ensure!(
                         known_consumer
                             || known_prefix_container
                             || known_intent
                             || self_linked
-                            || adopted_path,
+                            || adopted_path
+                            || adopted_container()?,
                         "unregistered backing namespace"
                     );
                 }

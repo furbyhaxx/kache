@@ -730,7 +730,45 @@ mod tests {
             panic!("{returned:?}");
         };
         assert_eq!(backing, first_backing);
-        assert_eq!(switched_from, Some(main_backing));
+        assert_eq!(switched_from, Some(main_backing.clone()));
+        assert_eq!(fs::read_link(f.repo().join("target")).unwrap(), backing);
+
+        // A new branch under a prefix whose branches were all left: their consent marks a container.
+        let provision_with = |adopted: &dyn Fn(&Path) -> bool| {
+            provision(
+                &f.policy,
+                &reg,
+                &f.repo(),
+                cargo,
+                &cargo_home,
+                &f.env,
+                ProvisionOptions::default(),
+                |backing| Ok(adopted(backing)),
+                |_, _| panic!("retain consent must not adopt"),
+            )
+        };
+        f.git(&["checkout", "main"]);
+        provision_with(&|backing| backing == main_backing).unwrap();
+        f.git(&["checkout", "-b", "feat/three"]);
+        assert!(
+            provision_with(&|_| false)
+                .unwrap_err()
+                .to_string()
+                .contains("unregistered backing namespace")
+        );
+        let prefix = first_backing.parent().unwrap();
+        assert!(
+            provision_with(&|backing| backing == prefix || backing == first_backing)
+                .unwrap_err()
+                .to_string()
+                .contains("unregistered backing namespace"),
+            "consent for the prefix itself marks it as a payload"
+        );
+        let ProvisionReport::Provisioned { backing, .. } =
+            provision_with(&|backing| backing == first_backing).unwrap()
+        else {
+            panic!("new branch under an adopted container");
+        };
         assert_eq!(fs::read_link(f.repo().join("target")).unwrap(), backing);
     }
 

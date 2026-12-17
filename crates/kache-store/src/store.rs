@@ -6312,7 +6312,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         path: &Path,
         external_target_roots: &[PathBuf],
     ) -> ExternalTargetAdoptionResult<ExternalTargetAdoption> {
-        self.adopt_external_target_with(path, external_target_roots, None, || {})
+        self.adopt_external_target_with(path, external_target_roots, None, false, || {})
     }
 
     /// Record consent only if `path` still names the caller's pinned backing.
@@ -6332,7 +6332,26 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         external_target_roots: &[PathBuf],
         expected: &fs::File,
     ) -> ExternalTargetAdoptionResult<ExternalTargetAdoption> {
-        self.adopt_external_target_with(path, external_target_roots, Some(expected), || {})
+        self.adopt_external_target_with(path, external_target_roots, Some(expected), false, || {})
+    }
+
+    /// Return the adoption of the caller's pinned backing, recording consent first if none exists.
+    ///
+    /// A managed workspace that returns to a branch reuses that branch's backing, which may
+    /// already carry consent from an earlier provision. That record is returned as is; any
+    /// other overlap still fails. The limits of [`Self::adopt_external_target_pinned`] apply.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::adopt_external_target_pinned`], except an adoption of this exact
+    /// backing is not an overlap.
+    pub fn ensure_external_target_adopted_pinned(
+        &self,
+        path: &Path,
+        external_target_roots: &[PathBuf],
+        expected: &fs::File,
+    ) -> ExternalTargetAdoptionResult<ExternalTargetAdoption> {
+        self.adopt_external_target_with(path, external_target_roots, Some(expected), true, || {})
     }
 
     fn adopt_external_target_with(
@@ -6340,6 +6359,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         path: &Path,
         external_target_roots: &[PathBuf],
         expected: Option<&fs::File>,
+        reuse_exact: bool,
         after_write: impl FnOnce(),
     ) -> ExternalTargetAdoptionResult<ExternalTargetAdoption> {
         self.refuse_write("adopt an external target")?;
@@ -6371,6 +6391,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             let adoptions = inventory_adoptions(&transaction)?;
             let mut pinned = Vec::new();
             let mut unlocated = Vec::new();
+            let mut reused = None;
             for adoption in adoptions {
                 let overlaps = backing.path.starts_with(&adoption.backing_path)
                     || adoption.backing_path.starts_with(&backing.path);
@@ -6403,6 +6424,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                     continue;
                 };
                 if overlaps {
+                    if reuse_exact
+                        && reused.is_none()
+                        && adoption.backing_path == backing.path
+                        && adoption_matches_file(&adoption, &backing.file)?
+                    {
+                        reused = Some(adoption);
+                        continue;
+                    }
                     return Err(ExternalTargetAdoptionError::Overlap {
                         path: backing.path.clone(),
                         existing: adoption.backing_path,
@@ -6439,6 +6468,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 return Err(ExternalTargetAdoptionError::Changed {
                     path: path.to_path_buf(),
                 });
+            }
+            if let Some(adoption) = reused {
+                db.revalidate()?;
+                return Ok(adoption);
             }
             db.revalidate()?;
             transaction.execute(

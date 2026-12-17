@@ -5036,6 +5036,7 @@ mod external_target_inventory {
                 &moved,
                 std::slice::from_ref(&f.allowed),
                 Some(&pinned),
+                false,
                 || {
                     fs::rename(&moved, f.allowed.join("moved-again")).unwrap();
                     fs::create_dir(&moved).unwrap();
@@ -5152,6 +5153,50 @@ mod external_target_inventory {
         ));
         f.store.release_adoption(adoption.id).unwrap();
         assert!(f.store.adopt_external_target(&f.backing, &roots).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ensure_adopted_reuses_consent_for_the_same_backing_only() {
+        let _serial = serialize_inventory_tests();
+        let f = Fixture::new();
+        let roots = [f.allowed.clone()];
+        let pinned = open_inventory_directory(&f.backing, false).unwrap();
+        let adoption = f
+            .store
+            .adopt_external_target_pinned(&f.backing, &roots, &pinned)
+            .unwrap();
+        assert!(matches!(
+            f.store
+                .adopt_external_target_pinned(&f.backing, &roots, &pinned),
+            Err(ExternalTargetAdoptionError::Overlap { .. })
+        ));
+        assert_eq!(
+            f.store
+                .ensure_external_target_adopted_pinned(&f.backing, &roots, &pinned)
+                .unwrap(),
+            adoption
+        );
+        assert_eq!(f.store.list_adoptions().unwrap(), vec![adoption]);
+
+        let child = f.backing.join("nested");
+        fs::create_dir(&child).unwrap();
+        let pinned_child = open_inventory_directory(&child, false).unwrap();
+        assert!(matches!(
+            f.store
+                .ensure_external_target_adopted_pinned(&child, &roots, &pinned_child),
+            Err(ExternalTargetAdoptionError::Overlap { .. })
+        ));
+
+        let moved = f.allowed.join("moved");
+        fs::rename(&f.backing, &moved).unwrap();
+        fs::create_dir(&f.backing).unwrap();
+        let replacement = open_inventory_directory(&f.backing, false).unwrap();
+        assert!(matches!(
+            f.store
+                .ensure_external_target_adopted_pinned(&f.backing, &roots, &replacement),
+            Err(ExternalTargetAdoptionError::StaleAdoption { .. })
+        ));
     }
 
     #[cfg(target_os = "linux")]
@@ -5386,8 +5431,12 @@ mod external_target_inventory {
             let path = f.workspace.join("target");
             let error = f
                 .store
-                .adopt_external_target_with(&path, std::slice::from_ref(&f.allowed), None, || {
-                    match change {
+                .adopt_external_target_with(
+                    &path,
+                    std::slice::from_ref(&f.allowed),
+                    None,
+                    false,
+                    || match change {
                         "root" => fs::rename(&f.allowed, f.temp.path().join("moved-root")).unwrap(),
                         "link" => {
                             fs::remove_file(&path).unwrap();
@@ -5397,8 +5446,8 @@ mod external_target_inventory {
                             fs::rename(&f.backing, f.allowed.join("moved")).unwrap();
                             fs::create_dir(&f.backing).unwrap();
                         }
-                    }
-                })
+                    },
+                )
                 .unwrap_err();
             assert!(matches!(error, ExternalTargetAdoptionError::Changed { .. }));
             assert!(f.store.list_adoptions().unwrap().is_empty());
@@ -5418,10 +5467,16 @@ mod external_target_inventory {
         fs::create_dir(&other).unwrap();
         let error = f
             .store
-            .adopt_external_target_with(&other, std::slice::from_ref(&f.allowed), None, || {
-                fs::rename(&f.backing, f.allowed.join("moved")).unwrap();
-                fs::create_dir(&f.backing).unwrap();
-            })
+            .adopt_external_target_with(
+                &other,
+                std::slice::from_ref(&f.allowed),
+                None,
+                false,
+                || {
+                    fs::rename(&f.backing, f.allowed.join("moved")).unwrap();
+                    fs::create_dir(&f.backing).unwrap();
+                },
+            )
             .unwrap_err();
         assert!(matches!(
             error,

@@ -83,8 +83,11 @@ mod unix_cli {
             ProvisionOptions { dry_run, ephemeral },
             |backing_path, backing_file| {
                 let store = Store::open(config)?;
-                let adoption =
-                    store.adopt_external_target_pinned(backing_path, &adopt_roots, backing_file)?;
+                let adoption = store.ensure_external_target_adopted_pinned(
+                    backing_path,
+                    &adopt_roots,
+                    backing_file,
+                )?;
                 Ok(adoption.id)
             },
         )?;
@@ -191,8 +194,11 @@ mod unix_cli {
             AbsorbOptions { dry_run, yes },
             |backing_path, backing_file| {
                 let store = Store::open(config)?;
-                let adoption =
-                    store.adopt_external_target_pinned(backing_path, &adopt_roots, backing_file)?;
+                let adoption = store.ensure_external_target_adopted_pinned(
+                    backing_path,
+                    &adopt_roots,
+                    backing_file,
+                )?;
                 Ok(adoption.id)
             },
         )?;

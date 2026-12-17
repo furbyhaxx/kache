@@ -22,6 +22,11 @@ prefix counts as registered only if store consent (an adoption of exactly that
 backing) vouches for it; a prefix that is itself adopted or recorded as a consumer
 namespace is still refused as an older payload.
 
+A record whose path now holds a different directory counts as removed only when both
+identities are stable Btrfs handles, the new directory belongs to the same repository,
+and none of that repository's worktrees is the recorded directory (a worktree removed
+and added again at the same path). Otherwise it stays unknown and keeps its backing.
+
 The registry belongs beneath resolved XDG state home (`kache/managed-targets`),
 outside the entire configured build device. This deliberately rejects even another
 subvolume on that device. Files are owner-private, bounded, atomically replaced and

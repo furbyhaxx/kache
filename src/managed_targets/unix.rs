@@ -263,7 +263,11 @@ fn git_command(path: &Path, env: &BTreeMap<OsString, OsString>) -> Command {
         .env("GIT_OPTIONAL_LOCKS", "0");
     command
 }
-fn git(path: &Path, env: &BTreeMap<OsString, OsString>, args: &[&str]) -> Result<Option<String>> {
+pub(crate) fn git(
+    path: &Path,
+    env: &BTreeMap<OsString, OsString>,
+    args: &[&str],
+) -> Result<Option<String>> {
     let output = git_command(path, env).args(args).output()?;
     if !output.status.success() {
         return Ok(None);

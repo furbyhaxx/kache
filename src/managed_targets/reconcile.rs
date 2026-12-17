@@ -8,7 +8,7 @@
 use super::{
     directory::Directory,
     registry::Registry,
-    unix::{Consumer, ObjectId},
+    unix::{Consumer, ObjectId, git},
 };
 use crate::config::managed_storage::{ManagedConsent, ManagedStorage};
 use anyhow::Result;
@@ -170,6 +170,9 @@ fn classify_consumer(
                 };
             };
             if !consumer.workspace.same_object(&id) {
+                if superseded(consumer, &id, env) {
+                    return ConsumerState::Removed;
+                }
                 return ConsumerState::Unknown {
                     reason: "workspace identity mismatch at accessible path; repair or re-provision to refresh"
                         .into(),
@@ -230,6 +233,32 @@ fn classify_consumer(
             reason: format!("workspace path inaccessible: {err}"),
         },
     }
+}
+
+/// A recreated directory took over the consumer's path, as when a worktree is removed and
+/// added again. Only stable Btrfs identities prove the old directory is a different object,
+/// and only the same repository's worktree list proves it did not move elsewhere.
+fn superseded(consumer: &Consumer, current: &ObjectId, env: &BTreeMap<OsString, OsString>) -> bool {
+    if consumer.workspace.btrfs.is_none() || current.btrfs.is_none() {
+        return false;
+    }
+    let Ok(Some(common)) = git(
+        &consumer.path,
+        env,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) else {
+        return false;
+    };
+    if !ObjectId::read(Path::new(&common)).is_ok_and(|id| consumer.common.same_object(&id)) {
+        return false;
+    }
+    let Some(worktrees) = git_worktrees(&consumer.path, env) else {
+        return false;
+    };
+    !worktrees.iter().any(|worktree| {
+        ObjectId::read(&worktree.join(&consumer.workspace_suffix))
+            .is_ok_and(|id| consumer.workspace.same_object(&id))
+    })
 }
 
 /// Return `true` only when the consumer has positively disappeared from disk.
@@ -982,6 +1011,80 @@ mod tests {
             None
         );
         assert!(fs::symlink_metadata(&usage_link).is_ok());
+    }
+
+    #[test]
+    fn worktree_recreated_at_the_same_path_supersedes_its_old_record() {
+        let f = ReconcileFixture::new();
+        let repo = f.init_repo("recreated", "dev");
+        if ObjectId::read(&repo).unwrap().btrfs.is_none() {
+            return;
+        }
+        let worktree = f.projects().join("recreated-wt");
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .env_clear()
+                    .envs(&f.env)
+                    .current_dir(&repo)
+                    .args(["-c", "core.hooksPath=/dev/null"])
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "{args:?}"
+            );
+        };
+        let reg = f.registry();
+        let cargo = Path::new(env!("CARGO"));
+        let cargo_home = f.root.path().join("cargo-home");
+        let provision_at = |path: &Path| {
+            provision(
+                &f.policy,
+                &reg,
+                path,
+                cargo,
+                &cargo_home,
+                &f.env,
+                ProvisionOptions::default(),
+                |_| Ok(false),
+                |_, _| Ok(50),
+            )
+            .unwrap();
+        };
+        let wt = worktree.to_str().unwrap();
+        git(&["worktree", "add", "-b", "feat/one", wt]);
+        provision_at(&worktree);
+        let old = reg
+            .read()
+            .unwrap()
+            .consumers
+            .into_values()
+            .find(|c| c.path == worktree)
+            .unwrap();
+
+        // The old worktree moved away and is still listed: not gone.
+        let moved = f.projects().join("recreated-moved");
+        git(&["worktree", "move", wt, moved.to_str().unwrap()]);
+        git(&["worktree", "add", "-b", "feat/two", wt]);
+        provision_at(&worktree);
+        assert!(matches!(
+            classify_consumer(&f.policy, &old, &f.env),
+            ConsumerState::Unknown { .. }
+        ));
+
+        git(&["worktree", "remove", "--force", moved.to_str().unwrap()]);
+        assert!(is_positively_removed(&f.policy, &old, &f.env));
+
+        // A different repository at the path proves nothing about where the old directory went.
+        git(&["worktree", "remove", "--force", wt]);
+        let other = f.init_repo("recreated-wt", "dev");
+        assert_eq!(other, worktree);
+        assert!(matches!(
+            classify_consumer(&f.policy, &old, &f.env),
+            ConsumerState::Unknown { .. }
+        ));
     }
 
     #[test]

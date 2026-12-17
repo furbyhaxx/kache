@@ -400,6 +400,7 @@ mod unix_cli {
                 continue;
             }
             if matches!(std::fs::symlink_metadata(&old.path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+                || crate::managed_targets::reconcile::is_positively_removed(&policy, old, &env)
             {
                 report.missing += 1;
                 continue;

@@ -746,12 +746,17 @@ pub(crate) fn plan_with_intents(
                     let known_intent = intents
                         .iter()
                         .any(|i| i.consumer.namespace.starts_with(rel));
+                    // Consent for the leaf cannot overlap consent for a prefix, so only a
+                    // consumer recorded at the prefix itself marks it as an older payload.
+                    let adopted_path = adopted
+                        && (rel == consumer.namespace
+                            || !consumers.iter().any(|c| c.namespace == rel));
                     ensure!(
                         known_consumer
                             || known_prefix_container
                             || known_intent
                             || self_linked
-                            || (adopted && rel == consumer.namespace),
+                            || adopted_path,
                         "unregistered backing namespace"
                     );
                 }

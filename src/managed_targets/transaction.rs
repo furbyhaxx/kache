@@ -669,6 +669,27 @@ mod tests {
                 .is_some()
         );
 
+        // Leave every `feat/*` branch so no consumer vouches for the `feat` prefix either.
+        f.git(&["checkout", "-b", "main"]);
+        let ProvisionReport::Provisioned {
+            backing: main_backing,
+            ..
+        } = provision(
+            &f.policy,
+            &reg,
+            &f.repo(),
+            cargo,
+            &cargo_home,
+            &f.env,
+            ProvisionOptions::default(),
+            |_| Ok(false),
+            |_, _| panic!("retain consent must not adopt"),
+        )
+        .unwrap()
+        else {
+            panic!("switch to main");
+        };
+
         // Switching back finds the first backing without a consumer; only its recorded consent admits it.
         f.git(&["checkout", "feat/one"]);
         let unadopted = provision(
@@ -709,7 +730,7 @@ mod tests {
             panic!("{returned:?}");
         };
         assert_eq!(backing, first_backing);
-        assert_eq!(switched_from, Some(second_backing));
+        assert_eq!(switched_from, Some(main_backing));
         assert_eq!(fs::read_link(f.repo().join("target")).unwrap(), backing);
     }
 
